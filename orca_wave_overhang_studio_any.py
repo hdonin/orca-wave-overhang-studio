@@ -5,11 +5,11 @@
 # name = "Orca Wave Overhang Studio"
 # description = "100% offline support-free Wave & Arc Overhang G-code post-processor for OrcaSlicer 2.5+: rewrites 90-deg overhangs and bridges into cooled Concentric Wave or Smooth Arc toolpaths with M82/M83 E-conservation, Floating Island safety guard, and interactive 2D layer toolpath inspector."
 # author = "sevenlabs3d"
-# version = "1.0.0"
+# version = "1.2.0"
 # ///
 # -*- coding: utf-8 -*-
 """
-Orca Wave Overhang Studio v1.0.0
+Orca Wave Overhang Studio v1.2.0
 100% Offline Support-Free Wave & Arc Overhang G-Code Post-Processor for OrcaSlicer 2.5+
 Author: SevenLabs 3D (@sevenlabs3d)
 License: MIT
@@ -18,8 +18,13 @@ License: MIT
 from __future__ import annotations
 
 import base64
+import hashlib
+import io
 import json
+import zipfile
+import encodings.cp437  # noqa: F401 (preload zip codec at import for 0 runtime open hooks)
 import math
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,7 +40,7 @@ except Exception:
 
 PLUGIN_ID = "orca_wave_overhang_studio"
 PLUGIN_NAME = "Orca Wave Overhang Studio"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.2.0"
 PLUGIN_AUTHOR = "SevenLabs 3D (@sevenlabs3d)"
 
 # ---------------------------------------------------------------------------
@@ -258,32 +263,139 @@ class WaveOverhangEngine:
     them into cooled Concentric Wave or Arc Petal toolpaths with exact E conservation.
     """
 
-    def _parse_header_meta(self, lines: List[str]) -> Dict[str, float]:
+    def _parse_header_meta(self, lines: List[str]) -> Dict[str, Any]:
         lh = 0.20
         lw = 0.42
         fd = 1.75
-        scan_lines = lines[:400] + (lines[-1500:] if len(lines) > 400 else [])
+        printer_model = ""
+        printer_settings_id = ""
+        nozzle_diameter = ""
+        nozzle_val = 0.0
+        lw_explicit = False
+        lw_pct = 0.0
+        filament_type = ""
+        retract_len = 0.6
+        retract_speed = 30.0
+        deretract_speed = 0.0
+        travel_speed = 150.0
+        use_fw_retract = False
+        fan_uses_p0 = False
+        scan_lines = lines[:400] + (lines[-2500:] if len(lines) > 400 else [])
         for ln in scan_lines:
             s = ln.strip()
-            if not s.startswith(";") or "=" not in s:
+            if not s.startswith(";"):
+                if not fan_uses_p0 and s.startswith("M106 P0"):
+                    fan_uses_p0 = True
+                continue
+            if "=" not in s:
                 continue
             key, rhs = s.lstrip("; ").split("=", 1)
             key = key.strip().lower()
-            rhs_val = rhs.strip().split(",")[0].split()[0] if rhs.strip() else ""
-            if not rhs_val or rhs_val.endswith("%"):
+            raw_rhs = rhs.strip().strip('"').strip("'")
+            if not raw_rhs:
+                continue
+            if key == "printer_model":
+                printer_model = raw_rhs
+                continue
+            elif key == "printer_settings_id":
+                printer_settings_id = raw_rhs
+                continue
+            elif key == "filament_type":
+                parts = [p.strip() for p in re.split(r"[;,]", raw_rhs) if p.strip()]
+                uniq = []
+                for p in parts:
+                    if p not in uniq:
+                        uniq.append(p)
+                if uniq:
+                    filament_type = "/".join(uniq[:3])
+                continue
+            elif key == "nozzle_diameter":
+                nd_str = re.split(r"[;,\s]+", raw_rhs)[0].strip()
+                try:
+                    nd_val = float(nd_str)
+                    if 0.10 <= nd_val <= 2.00:
+                        nozzle_diameter = f"{nd_val:g}"
+                        nozzle_val = nd_val
+                except Exception:
+                    pass
+                continue
+            elif key in ("use_firmware_retraction", "firmware_retraction"):
+                if raw_rhs.split(",")[0].strip().lower() in ("1", "true", "yes"):
+                    use_fw_retract = True
+                continue
+            rhs_val = re.split(r"[;,\s]+", raw_rhs)[0].strip()
+            if not rhs_val:
+                continue
+            if rhs_val.endswith("%"):
+                if key == "line_width":
+                    try:
+                        pct = float(rhs_val[:-1])
+                        if 50.0 <= pct <= 250.0:
+                            lw_pct = pct / 100.0
+                    except Exception:
+                        pass
                 continue
             try:
                 val = float(rhs_val)
             except Exception:
                 continue
-            if key == "layer_height" and 0.04 <= val <= 0.60:
+            if key == "layer_height" and 0.04 <= val <= 0.80:
                 lh = val
-            elif key in ("line_width", "outer_wall_line_width") and 0.15 <= val <= 1.50:
+            elif key in ("line_width", "outer_wall_line_width") and 0.15 <= val <= 2.00:
                 if key == "line_width":
                     lw = val
+                    lw_explicit = True
             elif key == "filament_diameter" and 1.50 <= val <= 3.10:
                 fd = val
-        return {"layer_height": lh, "line_width": lw, "filament_diameter": fd}
+            elif key in ("retraction_length", "retract_length") and 0.15 <= val <= 8.00:
+                retract_len = val
+            elif key in ("retraction_speed", "retract_speed") and 15.0 <= val <= 120.0:
+                retract_speed = val
+            elif key in ("deretraction_speed", "deretract_speed") and 15.0 <= val <= 120.0:
+                deretract_speed = val
+            elif key == "travel_speed" and 50.0 <= val <= 500.0:
+                travel_speed = min(400.0, val)
+        # If line_width was specified as % (or omitted) on a non-0.4mm nozzle (e.g. 0.2/0.6/0.8mm), scale from nozzle_diameter
+        if not lw_explicit and nozzle_val > 0.0:
+            lw = round(nozzle_val * (lw_pct if lw_pct > 0.0 else 1.05), 3)
+        if deretract_speed <= 0.0:
+            deretract_speed = retract_speed
+        # Prefer printer_settings_id (exact active printer profile selected in OrcaSlicer)
+        # over inherited base printer_model (e.g. "Anycubic Kobra 4" inheriting "Anycubic Kobra X")
+        display_printer = printer_settings_id or printer_model
+        return {
+            "layer_height": lh,
+            "line_width": lw,
+            "filament_diameter": fd,
+            "printer_model": display_printer,
+            "printer_base_model": printer_model,
+            "printer_settings_id": printer_settings_id,
+            "nozzle_diameter": nozzle_diameter,
+            "filament_type": filament_type,
+            "retract_length": retract_len,
+            "retract_speed": retract_speed,
+            "deretract_speed": deretract_speed,
+            "travel_speed": travel_speed,
+            "use_firmware_retraction": use_fw_retract,
+            "fan_uses_p0": fan_uses_p0,
+        }
+
+    @staticmethod
+    def _build_export_filename(source_filename: str, demo_id: str = "", is_3mf: bool = False) -> str:
+        ext = ".gcode.3mf" if is_3mf else ".gcode"
+        name = str(source_filename or "").strip()
+        if name:
+            name = name.replace("\\", "/").split("/")[-1]
+            name = re.sub(r"[^A-Za-z0-9._+\- ()]", "_", name).strip()
+            stem = re.sub(r"\.(?:gcode\.3mf|3mf|gcode|gco|g|txt)$", "", name, flags=re.IGNORECASE).strip()
+            stem = re.sub(r"(?:_wave)+$", "", stem, flags=re.IGNORECASE).strip()
+            if stem:
+                return f"{stem}_wave{ext}"
+        if demo_id:
+            safe_demo = re.sub(r"[^A-Za-z0-9_\-]", "_", str(demo_id)).strip()
+            if safe_demo:
+                return f"{safe_demo}_wave{ext}"
+        return f"wave_overhang_processed{ext}"
 
     @staticmethod
     def _linearize_arc(
@@ -347,12 +459,16 @@ class WaveOverhangEngine:
             if active_block is not None:
                 active_block["end"] = end_idx
                 active_block["exit_e"] = e
+                active_block["exit_x"] = x
+                active_block["exit_y"] = y
                 if active_block["segs"]:
                     cur_layer["overhang_blocks"].append(active_block)
                 active_block = None
             if active_any_block is not None:
                 active_any_block["end"] = end_idx
                 active_any_block["exit_e"] = e
+                active_any_block["exit_x"] = x
+                active_any_block["exit_y"] = y
                 if active_any_block["segs"]:
                     cur_layer["type_blocks"].append(active_any_block)
                 active_any_block = None
@@ -404,6 +520,10 @@ class WaveOverhangEngine:
                         "end": idx,
                         "type_tag": cur_type,
                         "segs": [],
+                        "entry_x": x,
+                        "entry_y": y,
+                        "exit_x": x,
+                        "exit_y": y,
                         "entry_e": e,
                         "exit_e": e,
                         "entry_fan": fan_s,
@@ -415,6 +535,10 @@ class WaveOverhangEngine:
                             "end": idx,
                             "type_tag": cur_type,
                             "segs": [],
+                            "entry_x": x,
+                            "entry_y": y,
+                            "exit_x": x,
+                            "exit_y": y,
                             "entry_e": e,
                             "exit_e": e,
                             "entry_fan": fan_s,
@@ -562,6 +686,32 @@ class WaveOverhangEngine:
             if not raw_lines:
                 break
 
+            # Nearest-neighbor ordering within each front iteration to prevent cross-gap ping-ponging
+            if len(raw_lines) > 1 and polylines:
+                last_x, last_y = polylines[-1][-1]
+                ordered_lines: List[LineString] = []
+                remaining = list(raw_lines)
+                while remaining:
+                    best_i = 0
+                    best_d = 1e18
+                    for ri, rln in enumerate(remaining):
+                        c0 = rln.coords[0]
+                        c1 = rln.coords[-1]
+                        d0 = math.hypot(c0[0] - last_x, c0[1] - last_y)
+                        d1 = math.hypot(c1[0] - last_x, c1[1] - last_y)
+                        dmin = d0 if d0 < d1 else d1
+                        if dmin < best_d:
+                            best_d = dmin
+                            best_i = ri
+                    chosen = remaining.pop(best_i)
+                    ordered_lines.append(chosen)
+                    c0, c1 = chosen.coords[0], chosen.coords[-1]
+                    if math.hypot(c0[0] - last_x, c0[1] - last_y) <= math.hypot(c1[0] - last_x, c1[1] - last_y):
+                        last_x, last_y = c1[0], c1[1]
+                    else:
+                        last_x, last_y = c0[0], c0[1]
+                raw_lines = ordered_lines
+
             for ln in raw_lines:
                 if ln.length < 0.35:
                     continue
@@ -608,6 +758,35 @@ class WaveOverhangEngine:
         if len(lines) < 5:
             return {"ok": False, "error": "G-code file is empty or too short."}
 
+        # Double-processing guard: detect already post-processed G-code immediately
+        head_sample = "\n".join(lines[:20])
+        if ("Post-processed by Orca Wave Overhang Studio" in head_sample) or any(
+            l.lstrip().startswith(";WAVE_OVERHANG_START") for l in lines
+        ):
+            existing_blocks = sum(1 for l in lines if l.lstrip().startswith(";WAVE_OVERHANG_START"))
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "ok": True,
+                "already_processed": True,
+                "extrusion_mode": "Already Processed",
+                "header_meta": self._parse_header_meta(lines),
+                "stats": {
+                    "layers_total": 0,
+                    "overhang_layers": 0,
+                    "regions_converted": existing_blocks,
+                    "islands_skipped": 0,
+                    "max_span_mm": 0.0,
+                    "wave_path_mm": 0.0,
+                    "est_support_saved_g": 0.0,
+                    "elapsed_ms": elapsed_ms,
+                },
+                "warnings": [
+                    f"Already processed by Orca Wave Overhang Studio ({existing_blocks} wave regions found). Load the original OrcaSlicer .gcode to re-run."
+                ],
+                "layer_previews": [],
+                "b64_gcode": "",
+            }
+
         meta = self._parse_header_meta(lines)
         lh = meta["layer_height"]
         lw = meta["line_width"]
@@ -627,7 +806,16 @@ class WaveOverhangEngine:
 
         feed_f = int(round(speed_mms * 60.0))
         fan_s_val = int(round(fan_pct * 2.55))
-        e_per_mm = (lw * lh * flow_mult) / (math.pi * (fd * 0.5) ** 2)
+        fan_prefix = "M106 P0 S" if meta.get("fan_uses_p0") else "M106 S"
+        fil_area = math.pi * (fd * 0.5) ** 2
+        retract_len = float(meta.get("retract_length", 0.6))
+        retract_f = int(round(float(meta.get("retract_speed", 30.0)) * 60.0))
+        deretract_f = int(round(float(meta.get("deretract_speed", meta.get("retract_speed", 30.0))) * 60.0))
+        travel_f = int(round(float(meta.get("travel_speed", 150.0)) * 60.0))
+        use_fw_retract = bool(meta.get("use_firmware_retraction", False))
+        # Nozzle-agnostic minimum width & span guards scaled dynamically from line_width (works for 0.2/0.4/0.6/0.8mm+)
+        min_half_width = max(0.35, lw * 1.30)
+        min_span_mm = max(0.80, lw * 3.50)
 
         layers, rel_e = self._extract_layers(lines)
 
@@ -642,10 +830,16 @@ class WaveOverhangEngine:
         total_wave_len_mm = 0.0
 
         prev_footprint = Polygon()
+        prev_z: Optional[float] = None
 
         for lay in layers:
             lay_idx = lay["index"]
-            z_val = round(float(lay["z"]), 2)
+            z_val = round(float(lay["z"]), 3)
+            # Adaptive / variable layer height support: use actual dz when valid, else header layer_height
+            dz = (z_val - prev_z) if (prev_z is not None) else lh
+            lay_lh = dz if (0.04 <= dz <= 0.80) else lh
+            e_per_mm = (lw * lay_lh * flow_mult) / fil_area
+            prev_z = z_val
             blocks = list(lay["overhang_blocks"])
             # Geometric fallback: if OrcaSlicer tagged a flat 90-deg overhang as Bottom surface / Outer wall / Solid infill,
             # detect any type_block whose footprint extends significantly into unsupported air (>= 3.0 mm^2)!
@@ -704,6 +898,10 @@ class WaveOverhangEngine:
                                 f"Layer #{lay_idx} (Z={z_val}mm): Floating island detected (no side anchor) — skipped for safety."
                             )
                             continue
+                        # Nozzle-agnostic width guard: skip narrow 1-2 line bridges/strips (< ~2.6*lw wide)
+                        # so OrcaSlicer's native tensioned bridges remain intact on any nozzle (0.2-0.8mm+)
+                        if poly.buffer(-min_half_width).is_empty:
+                            continue
 
                         # Save anchor sample points for visual inspector
                         ab = anchor.boundary
@@ -715,7 +913,8 @@ class WaveOverhangEngine:
                         w_paths, span_mm = self._build_wave_paths(
                             poly, anchor, algorithm, pattern_order, wave_step, wave_amp, wave_freq
                         )
-                        if not w_paths:
+                        # Nozzle-agnostic micro-span guard: skip tiny overhangs (< 3.5*lw, e.g. embossed text edges)
+                        if not w_paths or span_mm < min_span_mm:
                             continue
 
                         block_span = max(block_span, span_mm)
@@ -730,15 +929,44 @@ class WaveOverhangEngine:
                         lay_converted += 1
                         global_max_span = max(global_max_span, block_span)
 
-                        # Emit safe G-code block preserving exact E state (M83 or M82) and restoring fan
+                        # Emit safe G-code block preserving exact E state (M83 or M82), retracting long travels,
+                        # returning nozzle cleanly to original block exit XY, and restoring fan
                         rep: List[str] = [
                             f";WAVE_OVERHANG_START alg={algorithm} step={wave_step:.2f} speed={speed_mms:.1f}mm/s span={block_span:.1f}mm",
-                            f"M106 S{fan_s_val} ; Wave Overhang max cooling ({fan_pct}%)",
+                            f"{fan_prefix}{fan_s_val} ; Wave Overhang max cooling ({fan_pct}%)",
                         ]
                         cur_e = float(blk["entry_e"])
+                        cur_x = float(blk.get("entry_x", block_wave_paths[0][0][0]))
+                        cur_y = float(blk.get("entry_y", block_wave_paths[0][0][1]))
+
+                        def _emit_travel(tx: float, ty: float) -> None:
+                            nonlocal cur_x, cur_y, cur_e
+                            tdist = math.hypot(tx - cur_x, ty - cur_y)
+                            if tdist < 0.05:
+                                return
+                            if tdist > 2.5:
+                                if use_fw_retract:
+                                    rep.append("G10")
+                                elif rel_e:
+                                    rep.append(f"G1 E-{retract_len:.4f} F{retract_f}")
+                                else:
+                                    cur_e -= retract_len
+                                    rep.append(f"G1 E{cur_e:.5f} F{retract_f}")
+                                rep.append(f"G0 X{tx:.3f} Y{ty:.3f} F{travel_f}")
+                                if use_fw_retract:
+                                    rep.append("G11")
+                                elif rel_e:
+                                    rep.append(f"G1 E{retract_len:.4f} F{deretract_f}")
+                                else:
+                                    cur_e += retract_len
+                                    rep.append(f"G1 E{cur_e:.5f} F{deretract_f}")
+                            else:
+                                rep.append(f"G0 X{tx:.3f} Y{ty:.3f} F{travel_f}")
+                            cur_x, cur_y = tx, ty
+
                         for poly_pts in block_wave_paths:
                             lay_wave_paths.append([[p[0], p[1]] for p in poly_pts])
-                            rep.append(f"G0 X{poly_pts[0][0]:.3f} Y{poly_pts[0][1]:.3f} F9000")
+                            _emit_travel(poly_pts[0][0], poly_pts[0][1])
                             for k in range(1, len(poly_pts)):
                                 x0, y0 = poly_pts[k - 1]
                                 x1, y1 = poly_pts[k]
@@ -752,10 +980,16 @@ class WaveOverhangEngine:
                                 else:
                                     cur_e += de
                                     rep.append(f"G1 X{x1:.3f} Y{y1:.3f} E{cur_e:.5f} F{feed_f}")
+                                cur_x, cur_y = x1, y1
+
+                        # Return nozzle cleanly to original block exit XY so subsequent slicer G1 moves never drag
+                        exit_x = float(blk.get("exit_x", cur_x))
+                        exit_y = float(blk.get("exit_y", cur_y))
+                        _emit_travel(exit_x, exit_y)
 
                         if not rel_e:
                             rep.append(f"G92 E{float(blk['exit_e']):.5f} ; restore absolute E baseline")
-                        rep.append(f"M106 S{int(round(blk['entry_fan']))} ; restore previous fan speed")
+                        rep.append(f"{fan_prefix}{int(round(blk['entry_fan']))} ; restore previous fan speed")
                         rep.append(";WAVE_OVERHANG_END")
                         replacements[blk["start"]] = (blk["end"], rep)
 
@@ -822,8 +1056,107 @@ class WaveOverhangEngine:
             "warnings": warnings[:12],
             "layer_previews": layer_previews,
             "b64_gcode": base64.b64encode(out_gcode.encode("utf-8")).decode("ascii") if include_output else "",
-            "filename": "wave_overhang_processed.gcode",
+            "filename": self._build_export_filename(
+                str(params.get("source_filename") or ""),
+                str(params.get("demo_id") or "") if not params.get("gcode_b64") else "",
+                is_3mf=False,
+            ),
+            "is_3mf": False,
         }
+
+    def process_gcode_3mf(self, raw_bytes: bytes, params: Dict[str, Any], include_output: bool = True) -> Dict[str, Any]:
+        """Opens a sliced OrcaSlicer .gcode.3mf package in memory, rewrites Metadata/plate_*.gcode
+        with Wave Overhang toolpaths, updates matching .md5 sidecars, and preserves all 3MF
+        plate metadata, thumbnails, and filament mappings so OrcaSlicer keeps the Print button enabled."""
+        t0 = time.perf_counter()
+        try:
+            in_buf = io.BytesIO(raw_bytes)
+            with zipfile.ZipFile(in_buf, "r") as zin:
+                infos = zin.infolist()
+                entries = {info.filename: (info, zin.read(info.filename)) for info in infos}
+        except Exception as exc:
+            return {"ok": False, "error": f"Invalid .gcode.3mf archive: {exc}"}
+
+        gcode_keys = sorted(
+            [k for k in entries if k.lower().endswith(".gcode") and not k.lower().startswith("__macosx/")],
+            key=lambda k: (0 if "metadata/plate_1.gcode" in k.lower() else (1 if "metadata/plate_" in k.lower() else 2), k.lower()),
+        )
+        if not gcode_keys:
+            return {
+                "ok": False,
+                "error": (
+                    "This .3mf file has no sliced G-code inside. In OrcaSlicer, slice the plate first "
+                    "and use Export -> Export plate sliced file (.gcode.3mf)."
+                ),
+            }
+
+        primary_res: Optional[Dict[str, Any]] = None
+        rewritten_map: Dict[str, bytes] = {}
+        total_regions = 0
+        total_islands = 0
+        total_wave_mm = 0.0
+        total_saved_g = 0.0
+        max_span_all = 0.0
+
+        for idx, gk in enumerate(gcode_keys):
+            gc_text = entries[gk][1].decode("utf-8", errors="ignore")
+            # For preview-only, process the first plate (fast); for export, process all plates
+            if not include_output and idx > 0 and primary_res is not None:
+                break
+            res = self.process_gcode(gc_text, params, include_output=include_output)
+            if not res.get("ok"):
+                return res
+            if res.get("already_processed"):
+                res["is_3mf"] = True
+                res["plate_count"] = len(gcode_keys)
+                return res
+            st = res.get("stats") or {}
+            total_regions += int(st.get("regions_converted", 0))
+            total_islands += int(st.get("islands_skipped", 0))
+            total_wave_mm += float(st.get("wave_path_mm", 0.0))
+            total_saved_g += float(st.get("est_support_saved_g", 0.0))
+            max_span_all = max(max_span_all, float(st.get("max_span_mm", 0.0)))
+            if primary_res is None or (st.get("regions_converted", 0) > (primary_res.get("stats") or {}).get("regions_converted", 0)):
+                primary_res = res
+            if include_output and res.get("b64_gcode"):
+                rewritten_map[gk] = base64.b64decode(res["b64_gcode"])
+
+        assert primary_res is not None
+        out_b64 = ""
+        if include_output:
+            out_buf = io.BytesIO()
+            with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
+                for info in infos:
+                    fname = info.filename
+                    orig_data = entries[fname][1]
+                    if fname in rewritten_map:
+                        zout.writestr(fname, rewritten_map[fname], compress_type=zipfile.ZIP_DEFLATED)
+                    elif fname.lower().endswith(".gcode.md5"):
+                        base_gc = fname[:-4]
+                        matched = rewritten_map.get(base_gc)
+                        if matched is not None:
+                            new_md5 = hashlib.md5(matched).hexdigest().encode("ascii")
+                            zout.writestr(fname, new_md5, compress_type=zipfile.ZIP_DEFLATED)
+                        else:
+                            zout.writestr(fname, orig_data, compress_type=info.compress_type)
+                    else:
+                        zout.writestr(fname, orig_data, compress_type=info.compress_type)
+            out_b64 = base64.b64encode(out_buf.getvalue()).decode("ascii")
+
+        primary_res["stats"]["regions_converted"] = total_regions
+        primary_res["stats"]["islands_skipped"] = total_islands
+        primary_res["stats"]["wave_path_mm"] = round(total_wave_mm, 1)
+        primary_res["stats"]["est_support_saved_g"] = round(total_saved_g, 1)
+        primary_res["stats"]["max_span_mm"] = round(max_span_all, 1)
+        primary_res["stats"]["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        primary_res["b64_gcode"] = out_b64
+        primary_res["is_3mf"] = True
+        primary_res["plate_count"] = len(gcode_keys)
+        primary_res["filename"] = self._build_export_filename(
+            str(params.get("source_filename") or ""),
+            is_3mf=True,
+        )
+        return primary_res
 
 
 # ---------------------------------------------------------------------------
@@ -918,6 +1251,14 @@ button.small {{ padding: 4px 8px; font-size: 11.5px; }}
   color: var(--muted); font-size: 12px; background: rgba(34, 211, 238, 0.04);
 }}
 .dropzone:hover {{ border-color: var(--wave); color: var(--text); }}
+.printer-badge {{
+  background: rgba(56, 189, 248, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-radius: 7px; padding: 6px 9px;
+  font-size: 11.5px; line-height: 1.4; color: var(--text);
+}}
+.printer-badge .pb-main {{ font-weight: 600; color: #7dd3fc; }}
+.printer-badge .pb-sub {{ font-size: 10.5px; color: var(--muted); margin-top: 2px; }}
 .notice {{
   background: rgba(245, 158, 11, 0.10); border: 1px solid rgba(245, 158, 11, 0.35);
   color: #fde68a; border-radius: 8px; padding: 8px 10px; font-size: 11.5px; line-height: 1.4;
@@ -942,88 +1283,199 @@ canvas:active {{ cursor: grabbing; }}
 .stats {{ display: flex; gap: 12px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }}
 .stats strong {{ color: var(--text); }}
 .warn-box {{ font-size: 11.5px; color: var(--warn); }}
+.flow-banner {{
+  background: rgba(34, 211, 238, 0.08);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  border-radius: 8px; padding: 8px 10px;
+  font-size: 11.5px; line-height: 1.45; color: var(--text);
+}}
+.flow-banner strong {{ color: var(--wave); }}
+.scope-hint {{
+  font-size: 11px; color: var(--ok); line-height: 1.35;
+  margin-top: -3px;
+}}
+.scope-pill {{
+  display: inline-flex; align-items: center; gap: 5px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7; border-radius: 999px;
+  padding: 3px 9px; font-size: 11px; font-weight: 600;
+  white-space: nowrap;
+}}
+.scope-pill.empty {{
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+}}
+button.primary:disabled {{ opacity: 0.68; cursor: wait; }}
+.export-toast {{
+  position: fixed; top: 62px; right: 16px; z-index: 9999;
+  display: none; align-items: center; gap: 10px;
+  background: rgba(6, 78, 59, 0.96);
+  border: 1px solid #10b981;
+  color: #ecfdf5; border-radius: 10px;
+  padding: 11px 14px; font-size: 12.5px; font-weight: 600;
+  box-shadow: 0 12px 28px rgba(0,0,0,0.45);
+  max-width: 440px;
+}}
+.export-toast.show {{ display: flex; }}
+.export-toast.working {{
+  background: rgba(14, 116, 144, 0.96);
+  border-color: #22d3ee; color: #ecfeff;
+}}
+.export-toast.warn {{
+  background: rgba(120, 53, 15, 0.96);
+  border-color: #f59e0b; color: #fef3c7;
+}}
+.export-toast .toast-close {{
+  background: transparent; border: none; color: inherit;
+  font-size: 16px; line-height: 1; padding: 0 2px; cursor: pointer; opacity: 0.8;
+}}
+.export-toast .toast-close:hover {{ opacity: 1; background: transparent; }}
+
+  @media (prefers-color-scheme: light) {{
+    :root {{
+      --bg: #f6f8fa; --panel: #ffffff; --panel2: #f1f5f9; --card: #f1f5f9; --border: #cbd5e1;
+      --text: #0f172a; --muted: #475569; --accent: #0369a1; --wave: #0284c7;
+      --orig: #dc2626; --ok: #15803d; --warn: #b45309; --accent2: #15803d;
+    }}
+    html, body {{ background: var(--bg); color: var(--text); }}
+    .card {{ background: var(--panel2); border-color: var(--border); color: var(--text); }}
+    .card-title {{ color: var(--accent); }}
+    input[type="number"], select {{ background: #ffffff; color: #0f172a; border-color: #cbd5e1; }}
+    button {{ background: #e2e8f0; color: #0f172a; border-color: #cbd5e1; }}
+    button:hover {{ background: #cbd5e1; border-color: var(--accent); }}
+    button.primary {{ background: linear-gradient(135deg, #0284c7, #0891b2); color: #ffffff; border-color: transparent; }}
+    .badge {{ background: #e0f2fe; color: #0369a1; border-color: #7dd3fc; }}
+    .dropzone {{ background: #ffffff; border-color: #94a3b8; color: #334155; }}
+    .dropzone:hover {{ border-color: #0284c7; color: #0f172a; background: #f0f9ff; }}
+    .flow-banner {{ background: #f0f9ff; border-color: #7dd3fc; color: #0f172a; }}
+    .flow-banner strong {{ color: #0369a1; }}
+    .pipe-badge {{ background: #ecfdf5; border-color: #6ee7b7; color: #064e3b; }}
+    .pipe-badge strong {{ color: #047857; }}
+    .printer-badge {{ background: #eff6ff; border-color: #93c5fd; color: #0f172a; }}
+    .printer-badge .pb-main {{ color: #0369a1; }}
+    .notice {{ background: #fffbeb; border-color: #fcd34d; color: #78350f; }}
+    .scope-pill {{ background: #dcfce7; border-color: #86efac; color: #166534; }}
+    .scope-pill.empty {{ background: #fef3c7; border-color: #fcd34d; color: #92400e; }}
+    details.adv-details {{ background: #ffffff; border-color: #cbd5e1; color: #0f172a; }}
+    details.adv-details > summary {{ color: #0f172a; }}
+    canvas {{ background: #0a0c10; }}
+  }}
+  .pipe-badge {{
+    background: linear-gradient(135deg, rgba(16,185,129,0.16), rgba(59,130,246,0.14));
+    border: 1px solid rgba(16,185,129,0.42);
+    border-radius: 8px; padding: 8px 10px; font-size: 11.5px; line-height: 1.4;
+    margin-bottom: 8px;
+  }}
+  .pipe-badge strong {{ color: #10b981; }}
+  details.adv-details {{
+    border: 1px solid var(--border, #2d3748);
+    border-radius: 8px; padding: 6px 8px; margin-top: 8px;
+    background: rgba(128,128,128,0.05);
+  }}
+  details.adv-details > summary {{
+    cursor: pointer; font-weight: 600; font-size: 12px;
+    list-style: none; display: flex; align-items: center; justify-content: space-between;
+    user-select: none; padding: 2px 0;
+  }}
+  details.adv-details > summary::-webkit-details-marker {{ display: none; }}
+  details.adv-details > summary::after {{ content: "+"; font-size: 14px; opacity: 0.8; }}
+  details.adv-details[open] > summary::after {{ content: "-"; }}
+  details.adv-details .adv-body {{ margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }}
 </style>
 </head>
 <body>
+<div class="export-toast" id="exportToast"><span id="exportToastMsg"></span><button class="toast-close" id="btnCloseToast" title="Close">&times;</button></div>
 <div class="app">
   <div class="topbar">
     <div class="brand">
       <span>{PLUGIN_NAME}</span>
-      <span class="badge">v{PLUGIN_VERSION} · Support-Free G-Code</span>
+      <span class="badge" id="t_badge">v{PLUGIN_VERSION} · Support-Free G-Code</span>
     </div>
     <div class="top-actions">
-      <select id="langSel" style="width:94px;">
+      <select id="langSel" style="width:118px;">
         <option value="en">English</option>
-        <option value="pt">Portugues</option>
-        <option value="es">Espanol</option>
+        <option value="pt">Português</option>
+        <option value="es">Español</option>
         <option value="de">Deutsch</option>
-        <option value="fr">Francais</option>
-        <option value="zh">Zhongwen</option>
-        <option value="ja">Nihongo</option>
+        <option value="fr">Français</option>
+        <option value="zh">中文</option>
+        <option value="ja">日本語</option>
       </select>
       <button class="primary" id="btnExport">Export Wave G-Code</button>
     </div>
   </div>
 
   <div class="sidebar">
+    <div class="flow-banner" id="t_flow">
+      <strong>How it works:</strong> 1. Drop sliced <code>.gcode.3mf</code> or <code>.gcode</code> &rarr; 2. Pick a Preset (<strong>applies to entire model</strong>) &rarr; 3. Export.
+    </div>
     <div class="card">
       <div class="card-title" id="t_src">1. G-Code Input (Sliced with Supports OFF)</div>
-      <div class="dropzone" id="dropzone">Click or drop sliced .gcode file here</div>
-      <input type="file" id="fileInput" accept=".gcode,.gco,.g,.txt" style="display:none;">
+      <div class="dropzone" id="dropzone">Click or drop sliced .gcode or .gcode.3mf here</div>
+      <input type="file" id="fileInput" accept=".gcode,.gco,.g,.3mf,.txt" style="display:none;">
+      <div class="printer-badge" id="printerBadge" style="display:none;"></div>
       <div class="row">
         <select id="demoSel">
-          <option value="ledge_90deg">Demo: 90-Deg Cantilever Ledge (14mm)</option>
-          <option value="counterbore_hole">Demo: Bolt Counterbore Shelf (M4)</option>
-          <option value="arch_bridge">Demo: Wide Flat Bridge Arch (28mm)</option>
+          <option value="ledge_90deg" id="opt_demo_ledge">Demo: 90-Deg Cantilever Ledge (14mm)</option>
+          <option value="counterbore_hole" id="opt_demo_hole">Demo: Bolt Counterbore Shelf (M4)</option>
+          <option value="arch_bridge" id="opt_demo_arch">Demo: Wide Flat Bridge Arch (28mm)</option>
         </select>
         <button class="small" id="btnLoadDemo">Load Demo</button>
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-title" id="t_preset">2. Algorithm & 1-Click Presets</div>
-      <div class="row">
-        <select id="presetSel">
-          <option value="pla_safe_wave">Preset: PLA Safe Wave (Recommended)</option>
-          <option value="pla_smooth_arcs">Preset: PLA Smooth Concentric Arcs</option>
-          <option value="fast_bridges">Preset: Fast High-Flow Cooling Wave</option>
-          <option value="counterbore_rings">Preset: Bolt Counterbore / Hole Shelf</option>
-        </select>
-        <button class="small" id="btnApplyPreset">Apply</button>
-      </div>
-      <div class="grid2">
-        <label>Toolpath Mode
-          <select id="algorithm">
-            <option value="concentric_wave">Concentric Wave Fronts</option>
-            <option value="arc_petals">Smooth Concentric Arcs</option>
-          </select>
-        </label>
-        <label>Pass Ordering
-          <select id="patternOrder">
-            <option value="zigzag">ZigZag (Min Travel)</option>
-            <option value="monotonic">Monotonic (Uniform)</option>
-          </select>
-        </label>
-      </div>
-      <div class="grid2">
-        <label>Step-Over (mm)<input type="number" id="waveStep" value="0.36" min="0.22" max="0.75" step="0.02"></label>
-        <label>Anchor Overlap (mm)<input type="number" id="anchorOverlap" value="0.45" min="0.20" max="1.20" step="0.05"></label>
-        <label>Wave Amplitude (mm)<input type="number" id="waveAmp" value="0.14" min="0.0" max="0.40" step="0.02"></label>
-        <label>Wave Frequency<input type="number" id="waveFreq" value="1.6" min="0.5" max="4.0" step="0.1"></label>
-      </div>
+    <div class="pipe-badge" id="t_pipe_badge">
+      <strong>Slicing Pipeline Ready (Optional):</strong> To auto-apply on G-code export or Print Plate, enable this plugin in <em>Process → Others → Slicing Pipeline / Post-processing plugins</em> (Advanced mode). To preview waves before printing, drop your <code>.gcode</code> / <code>.gcode.3mf</code> above.
     </div>
 
     <div class="card">
-      <div class="card-title" id="t_cool">3. Cooling, Speed & Safety Guardrails</div>
-      <div class="grid2">
-        <label>Wave Speed (mm/s)<input type="number" id="printSpeed" value="12" min="4" max="40" step="1"></label>
-        <label>Flow Multiplier<input type="number" id="flowMult" value="1.08" min="0.85" max="1.30" step="0.02"></label>
-        <label>Part Cooling Fan (%)<input type="number" id="fanPct" value="100" min="0" max="100" step="5"></label>
-        <label>Max Safe Span (mm)<input type="number" id="maxSafeSpan" value="25" min="5" max="60" step="1"></label>
+      <div class="card-title" id="t_preset">2. Quick Mode Preset (Entire Part)</div>
+      <div class="scope-hint" id="t_scope_hint">1-click preset applies automatically to every overhang layer and to OrcaSlicer's Slicing Pipeline.</div>
+      <div class="row">
+        <select id="presetSel">
+          <option value="pla_safe_wave" id="opt_p_safe">Preset: PLA Safe Wave (Recommended)</option>
+          <option value="pla_smooth_arcs" id="opt_p_arcs">Preset: PLA Smooth Concentric Arcs</option>
+          <option value="fast_bridges" id="opt_p_fast">Preset: Fast High-Flow Cooling Wave</option>
+          <option value="counterbore_rings" id="opt_p_bolt">Preset: Bolt Counterbore / Hole Shelf</option>
+        </select>
       </div>
-      <label style="flex-direction:row;align-items:center;gap:6px;">
-        <input type="checkbox" id="includeBridges" checked> Also rewrite ;TYPE:Bridge regions
-      </label>
+
+      <details class="adv-details" id="advDetails">
+        <summary id="t_adv_sum">Advanced Tuning &amp; Safety Guardrails</summary>
+        <div class="adv-body">
+          <div class="grid2">
+            <label><span id="lbl_mode">Toolpath Mode</span>
+              <select id="algorithm">
+                <option value="concentric_wave" id="opt_alg_wave">Concentric Wave Fronts</option>
+                <option value="arc_petals" id="opt_alg_arcs">Smooth Concentric Arcs</option>
+              </select>
+            </label>
+            <label><span id="lbl_order">Pass Ordering</span>
+              <select id="patternOrder">
+                <option value="zigzag" id="opt_ord_zz">ZigZag (Min Travel)</option>
+                <option value="monotonic" id="opt_ord_mo">Monotonic (Uniform)</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid2">
+            <label><span id="lbl_step">Step-Over (mm)</span><input type="number" id="waveStep" value="0.36" min="0.22" max="0.75" step="0.02"></label>
+            <label><span id="lbl_anchor">Anchor Overlap (mm)</span><input type="number" id="anchorOverlap" value="0.45" min="0.20" max="1.20" step="0.05"></label>
+            <label><span id="lbl_amp">Wave Amplitude (mm)</span><input type="number" id="waveAmp" value="0.14" min="0.0" max="0.40" step="0.02"></label>
+            <label><span id="lbl_freq">Wave Frequency</span><input type="number" id="waveFreq" value="1.6" min="0.5" max="4.0" step="0.1"></label>
+          </div>
+          <div class="grid2">
+            <label><span id="lbl_speed">Wave Speed (mm/s)</span><input type="number" id="printSpeed" value="12" min="4" max="40" step="1"></label>
+            <label><span id="lbl_flow">Flow Multiplier</span><input type="number" id="flowMult" value="1.08" min="0.85" max="1.30" step="0.02"></label>
+            <label><span id="lbl_fan">Part Cooling Fan (%)</span><input type="number" id="fanPct" value="100" min="0" max="100" step="5"></label>
+            <label><span id="lbl_span">Max Safe Span (mm)</span><input type="number" id="maxSafeSpan" value="25" min="5" max="60" step="1"></label>
+          </div>
+          <label style="flex-direction:row;align-items:center;gap:6px;">
+            <input type="checkbox" id="includeBridges" checked> <span id="lbl_bridges">Also rewrite ;TYPE:Bridge regions</span>
+          </label>
+        </div>
+      </details>
     </div>
 
     <div class="notice" id="t_notice">
@@ -1033,23 +1485,26 @@ canvas:active {{ cursor: grabbing; }}
 
   <div class="main">
     <div class="vp-toolbar">
-      <div class="row">
-        <label style="flex-direction:row;align-items:center;gap:6px;">
-          <span id="t_layer">Overhang Layer:</span>
-          <select id="layerSel" style="width:170px;"></select>
+      <div class="row" style="flex-wrap:wrap;">
+        <label style="flex-direction:row;align-items:center;gap:6px;flex:0 0 auto;">
+          <span id="t_layer">Inspect Layer (Preview Only):</span>
+          <button class="small" id="btnPrevLayer" title="Previous overhang layer">&lt;</button>
+          <select id="layerSel" style="width:185px;"></select>
+          <button class="small" id="btnNextLayer" title="Next overhang layer">&gt;</button>
         </label>
-        <select id="viewMode" style="width:165px;">
-          <option value="both">Overlay: Before + Wave</option>
-          <option value="wave">After: Wave Paths Only</option>
-          <option value="orig">Before: Original Only</option>
+        <span class="scope-pill" id="scopePill">All overhang layers converted automatically</span>
+        <select id="viewMode" style="width:175px;">
+          <option value="both" id="opt_vm_both">Overlay: Before + Wave</option>
+          <option value="wave" id="opt_vm_wave">After: Wave Paths Only</option>
+          <option value="orig" id="opt_vm_orig">Before: Original Only</option>
         </select>
         <button class="small" id="btnResetView">Fit View</button>
       </div>
       <div class="legend">
-        <span><span class="swatch" style="background:#334155;"></span>Layer Below (Support)</span>
-        <span><span class="swatch" style="background:#f87171;"></span>Original Overhang</span>
-        <span><span class="swatch" style="background:#22d3ee;"></span>Wave Toolpath</span>
-        <span><span class="swatch" style="background:#facc15;"></span>Anchor Seed</span>
+        <span><span class="swatch" style="background:#334155;"></span><span id="leg_below">Layer Below (Support)</span></span>
+        <span><span class="swatch" style="background:#f87171;"></span><span id="leg_orig">Original Overhang</span></span>
+        <span><span class="swatch" style="background:#22d3ee;"></span><span id="leg_wave">Wave Toolpath</span></span>
+        <span><span class="swatch" style="background:#facc15;"></span><span id="leg_seed">Anchor Seed</span></span>
       </div>
     </div>
 
@@ -1068,18 +1523,285 @@ canvas:active {{ cursor: grabbing; }}
 const PRESETS = {presets_json};
 
 const I18N = {{
-  en: {{ src: "1. G-Code Input (Sliced with Supports OFF)", preset: "2. Algorithm & 1-Click Presets", cool: "3. Cooling, Speed & Safety Guardrails", layer: "Overhang Layer:" }},
-  pt: {{ src: "1. Entrada G-Code (Fatiado SEM Suportes)", preset: "2. Algoritmo & Presets de 1 Clique", cool: "3. Resfriamento, Velocidade & Seguranca", layer: "Camada de Overhang:" }},
-  es: {{ src: "1. Entrada G-Code (Laminado SIN Soportes)", preset: "2. Algoritmo y Presets de 1 Clic", cool: "3. Enfriamiento, Velocidad y Seguridad", layer: "Capa de Voladizo:" }},
-  de: {{ src: "1. G-Code-Eingabe (Ohne Stuetzen gesliced)", preset: "2. Algorithmus & 1-Klick-Presets", cool: "3. Kuehlung, Geschwindigkeit & Sicherheit", layer: "Ueberhang-Schicht:" }},
-  fr: {{ src: "1. Entree G-Code (Tranche SANS Supports)", preset: "2. Algorithme & Presets 1-Clic", cool: "3. Refroidissement, Vitesse & Securite", layer: "Couche Porte-a-faux:" }},
-  zh: {{ src: "1. G-Code Shuru (Wuzhicheng Qiepian)", preset: "2. Suanfa yu Yijian Yushe", cool: "3. Lengque, Sudu yu Anquan", layer: "Xuankong Ceng:" }},
-  ja: {{ src: "1. G-Code Nyuryoku (Sapoto Nashi)", preset: "2. Arugorizumu & Purisetto", cool: "3. Reikyaku, Sokudo & Anzen", layer: "Obahangu So:" }}
+  en: {{
+    badge: "v{PLUGIN_VERSION} · Support-Free G-Code",
+    flow: "<strong>How it works:</strong> 1. Drop sliced <code>.gcode.3mf</code> or <code>.gcode</code> &rarr; 2. Pick a Preset (<strong>applies to entire model</strong>) &rarr; 3. Export.",
+    src: "1. G-Code Input (Sliced with Supports OFF)",
+    dropzone: "Click or drop sliced .gcode or .gcode.3mf here",
+    loadDemo: "Load Demo",
+    demoLedge: "Demo: 90-Deg Cantilever Ledge (14mm)",
+    demoHole: "Demo: Bolt Counterbore Shelf (M4)",
+    demoArch: "Demo: Wide Flat Bridge Arch (28mm)",
+    pipeBadge: "<strong>Slicing Pipeline Ready (Optional):</strong> To auto-apply on G-code export or Print Plate, enable this plugin in <em>Process → Others → Slicing Pipeline / Post-processing plugins</em> (Advanced mode). To preview waves before printing, drop your <code>.gcode</code> / <code>.gcode.3mf</code> above.",
+    pipeDone: (n, fn) => `<strong>Slicing Pipeline Executed!</strong> Rewrote <strong>${{n}}</strong> overhang region${{n === 1 ? "" : "s"}} in <code>${{escapeHtml(fn)}}</code>.`,
+    preset: "2. Quick Mode Preset (Entire Part)",
+    scopeHint: "1-click preset applies automatically to every overhang layer and to OrcaSlicer's Slicing Pipeline.",
+    pSafe: "Preset: PLA Safe Wave (Recommended)",
+    pArcs: "Preset: PLA Smooth Concentric Arcs",
+    pFast: "Preset: Fast High-Flow Cooling Wave",
+    pBolt: "Preset: Bolt Counterbore / Hole Shelf",
+    advSum: "Advanced Tuning & Safety Guardrails",
+    lblMode: "Toolpath Mode", lblOrder: "Pass Ordering",
+    algWave: "Concentric Wave Fronts", algArcs: "Smooth Concentric Arcs",
+    ordZz: "ZigZag (Min Travel)", ordMo: "Monotonic (Uniform)",
+    lblStep: "Step-Over (mm)", lblAnchor: "Anchor Overlap (mm)",
+    lblAmp: "Wave Amplitude (mm)", lblFreq: "Wave Frequency",
+    lblSpeed: "Wave Speed (mm/s)", lblFlow: "Flow Multiplier",
+    lblFan: "Part Cooling Fan (%)", lblSpan: "Max Safe Span (mm)",
+    lblBridges: "Also rewrite ;TYPE:Bridge regions",
+    notice: "<strong>PLA Recommended:</strong> Wave Overhangs rely on rapid part cooling (100% fan, 8-15 mm/s) so each concentric pass hardens before the next anchors to it. Floating islands without side anchors are automatically skipped for safety.",
+    layer: "Inspect Layer (Preview Only):",
+    vmBoth: "Overlay: Before + Wave", vmWave: "After: Wave Paths Only", vmOrig: "Before: Original Only",
+    fitView: "Fit View",
+    legBelow: "Layer Below (Support)", legOrig: "Original Overhang", legWave: "Wave Toolpath", legSeed: "Anchor Seed",
+    stMode: "Mode", stReg: "Regions Rewritten", stSpan: "Max Span", stPath: "Wave Path", stSaved: "Est. Support Saved",
+    pillAll: (n) => n > 0 ? `All ${{n}} overhang layer${{n === 1 ? "" : "s"}} converted` : "No overhang layers detected",
+    expBtn: (n) => n > 0 ? `Export Full G-Code (${{n}} layer${{n === 1 ? "" : "s"}})` : "Export Full G-Code",
+    exporting: "Exporting G-Code...",
+    exported: (fn, kb, reg) => `Exported ${{fn}} (${{kb}} KB · ${{reg}} overhang regions rewritten)`,
+    printerLbl: "Printer in G-Code",
+    printerHint: "Exported G-code stays bound to this printer. Slice on your target printer first."
+  }},
+  pt: {{
+    badge: "v{PLUGIN_VERSION} · G-Code Sem Suportes",
+    flow: "<strong>Como funciona:</strong> 1. Solte o <code>.gcode.3mf</code> ou <code>.gcode</code> &rarr; 2. Escolha um Preset (<strong>aplica na peça inteira</strong>) &rarr; 3. Exporte.",
+    src: "1. Entrada de G-Code (Fatiado SEM Suportes)",
+    dropzone: "Clique ou solte um .gcode ou .gcode.3mf fatiado aqui",
+    loadDemo: "Carregar Demo",
+    demoLedge: "Demo: Balanço 90° em Cantilever (14mm)",
+    demoHole: "Demo: Rebaixo de Parafuso (M4)",
+    demoArch: "Demo: Ponte Plana Larga (28mm)",
+    pipeBadge: "<strong>Slicing Pipeline Pronto (Opcional):</strong> Para aplicar automaticamente ao exportar ou imprimir a placa, adicione este plugin em <em>Processo → Outros → Plugin de Pipeline de Fatiamento</em> (modo Avançado). Para visualizar as ondas antes de imprimir, solte o <code>.gcode</code> / <code>.gcode.3mf</code> acima.",
+    pipeDone: (n, fn) => `<strong>Slicing Pipeline Executado!</strong> Reescreveu <strong>${{n}}</strong> região(ões) de overhang em <code>${{escapeHtml(fn)}}</code>.`,
+    preset: "2. Preset Modo Rápido (Peça Inteira)",
+    scopeHint: "Aplicado automaticamente em todas as camadas de overhang e no Slicing Pipeline do OrcaSlicer.",
+    pSafe: "Preset: Onda Segura PLA (Recomendado)",
+    pArcs: "Preset: Arcos Concêntricos Suaves PLA",
+    pFast: "Preset: Onda Rápida Alto Fluxo",
+    pBolt: "Preset: Rebaixo de Parafuso / Furo",
+    advSum: "Ajustes Avançados e Trava de Segurança",
+    lblMode: "Modo de Trajetória", lblOrder: "Ordem dos Passes",
+    algWave: "Frentes de Onda Concêntricas", algArcs: "Arcos Concêntricos Suaves",
+    ordZz: "Zigue-Zague (Menor Viagem)", ordMo: "Monotônico (Uniforme)",
+    lblStep: "Passo Lateral (mm)", lblAnchor: "Sobreposição Ancoragem (mm)",
+    lblAmp: "Amplitude da Onda (mm)", lblFreq: "Frequência da Onda",
+    lblSpeed: "Velocidade Onda (mm/s)", lblFlow: "Multiplicador de Fluxo",
+    lblFan: "Ventoinha da Peça (%)", lblSpan: "Vão Máximo Seguro (mm)",
+    lblBridges: "Também reescrever regiões ;TYPE:Bridge",
+    notice: "<strong>PLA Recomendado:</strong> Overhangs em onda dependem de resfriamento rápido (ventoinha 100%, 8–15 mm/s) para cada passe endurecer antes do próximo ancorar nele. Ilhas flutuantes sem ancoragem lateral são ignoradas automaticamente por segurança.",
+    layer: "Inspecionar Camada (Apenas Preview):",
+    vmBoth: "Sobrepor: Antes + Onda", vmWave: "Depois: Apenas Ondas", vmOrig: "Antes: Apenas Original",
+    fitView: "Ajustar Zoom",
+    legBelow: "Camada Inferior (Base)", legOrig: "Overhang Original", legWave: "Trajetória Onda", legSeed: "Ponto de Ancoragem",
+    stMode: "Modo", stReg: "Regiões Convertidas", stSpan: "Vão Máx.", stPath: "Percurso Onda", stSaved: "Suporte Economizado",
+    pillAll: (n) => n > 0 ? `Todas as ${{n}} camada${{n === 1 ? "" : "s"}} convertida${{n === 1 ? "" : "s"}}` : "Nenhuma camada de overhang",
+    expBtn: (n) => n > 0 ? `Exportar G-Code Completo (${{n}} camada${{n === 1 ? "" : "s"}})` : "Exportar G-Code Completo",
+    exporting: "Exportando G-Code...",
+    exported: (fn, kb, reg) => `G-Code exportado! ${{fn}} (${{kb}} KB · ${{reg}} regiões convertidas)`,
+    printerLbl: "Impressora no G-Code",
+    printerHint: "O G-code exportado pertence a esta impressora. Fatie na impressora desejada antes."
+  }},
+  es: {{
+    badge: "v{PLUGIN_VERSION} · G-Code Sin Soportes",
+    flow: "<strong>Cómo funciona:</strong> 1. Suelta tu <code>.gcode.3mf</code> o <code>.gcode</code> &rarr; 2. Elige un Preset (<strong>aplica a toda la pieza</strong>) &rarr; 3. Exporta.",
+    src: "1. Entrada G-Code (Laminado SIN Soportes)",
+    dropzone: "Haz clic o suelta un .gcode o .gcode.3mf aquí",
+    loadDemo: "Cargar Demo",
+    demoLedge: "Demo: Voladizo 90° (14mm)",
+    demoHole: "Demo: Avellanado de Tornillo (M4)",
+    demoArch: "Demo: Puente Plano Ancho (28mm)",
+    pipeBadge: "<strong>Slicing Pipeline Listo (Opcional):</strong> Para aplicarlo automáticamente al exportar o imprimir, activa este plugin en <em>Proceso → Otros → Plugins de Slicing Pipeline / Post-procesamiento</em> (modo Avanzado). Para previsualizar las ondas antes de imprimir, suelta el archivo arriba.",
+    pipeDone: (n, fn) => `<strong>¡Slicing Pipeline Ejecutado!</strong> Reescribió <strong>${{n}}</strong> región(es) de voladizo en <code>${{escapeHtml(fn)}}</code>.`,
+    preset: "2. Preset Modo Rápido (Toda la Pieza)",
+    scopeHint: "Se aplica automáticamente a todas las capas de voladizo y al Slicing Pipeline.",
+    pSafe: "Preset: Onda Segura PLA (Recomendado)",
+    pArcs: "Preset: Arcos Concéntricos Suaves PLA",
+    pFast: "Preset: Onda Rápida Alto Flujo",
+    pBolt: "Preset: Avellanado / Agujero",
+    advSum: "Ajustes Avanzados y Seguridad",
+    lblMode: "Modo de Trayectoria", lblOrder: "Orden de Pasadas",
+    algWave: "Frentes de Onda Concéntricos", algArcs: "Arcos Concéntricos Suaves",
+    ordZz: "ZigZag (Menor Viaje)", ordMo: "Monotónico (Uniforme)",
+    lblStep: "Paso Lateral (mm)", lblAnchor: "Solape Anclaje (mm)",
+    lblAmp: "Amplitud Onda (mm)", lblFreq: "Frecuencia Onda",
+    lblSpeed: "Velocidad Onda (mm/s)", lblFlow: "Multiplicador Flujo",
+    lblFan: "Ventilador Capa (%)", lblSpan: "Luz Máx. Segura (mm)",
+    lblBridges: "También reescribir regiones ;TYPE:Bridge",
+    notice: "<strong>PLA Recomendado:</strong> Los voladizos en onda requieren enfriamiento rápido (100% ventilador, 8–15 mm/s). Las islas flotantes sin anclaje lateral se omiten automáticamente.",
+    layer: "Inspeccionar Capa (Solo Vista Previa):",
+    vmBoth: "Superponer: Antes + Onda", vmWave: "Después: Solo Ondas", vmOrig: "Antes: Solo Original",
+    fitView: "Ajustar Vista",
+    legBelow: "Capa Inferior (Base)", legOrig: "Voladizo Original", legWave: "Trayectoria Onda", legSeed: "Anclaje",
+    stMode: "Modo", stReg: "Regiones Convertidas", stSpan: "Luz Máx.", stPath: "Recorrido Onda", stSaved: "Soporte Ahorrado",
+    pillAll: (n) => n > 0 ? `Todas las ${{n}} capas convertidas` : "Sin capas de voladizo",
+    expBtn: (n) => n > 0 ? `Exportar G-Code Completo (${{n}} capas)` : "Exportar G-Code Completo",
+    exporting: "Exportando G-Code...",
+    exported: (fn, kb, reg) => `¡G-Code exportado! ${{fn}} (${{kb}} KB · ${{reg}} regiones convertidas)`,
+    printerLbl: "Impresora en G-Code",
+    printerHint: "El G-code exportado queda vinculado a esta impresora. Lamina primero en la impresora deseada."
+  }},
+  de: {{
+    badge: "v{PLUGIN_VERSION} · Stützfreier G-Code",
+    flow: "<strong>So funktioniert's:</strong> 1. <code>.gcode.3mf</code> oder <code>.gcode</code> laden &rarr; 2. Preset wählen (<strong>gilt fürs ganze Teil</strong>) &rarr; 3. Exportieren.",
+    src: "1. G-Code-Eingabe (Ohne Stützen gesliced)",
+    dropzone: "Geslicete .gcode oder .gcode.3mf hier ablegen",
+    loadDemo: "Demo laden",
+    demoLedge: "Demo: 90°-Überhangkante (14mm)",
+    demoHole: "Demo: Senkbohrung (M4)",
+    demoArch: "Demo: Breite Flachbrücke (28mm)",
+    pipeBadge: "<strong>Slicing Pipeline Bereit (Optional):</strong> Zum automatischen Anwenden beim Export/Druck in <em>Prozess → Sonstiges → Slicing Pipeline / Post-Processing Plugins</em> (Erweitert) aktivieren. Für die Vorschau Datei oben ablegen.",
+    pipeDone: (n, fn) => `<strong>Slicing Pipeline Ausgeführt!</strong> <strong>${{n}}</strong> Überhang-Bereich(e) in <code>${{escapeHtml(fn)}}</code> umgeschrieben.`,
+    preset: "2. Schnell-Preset (Ganzes Teil)",
+    scopeHint: "Wird automatisch auf alle Überhang-Schichten und die Slicing Pipeline angewendet.",
+    pSafe: "Preset: PLA Sichere Welle (Empfohlen)",
+    pArcs: "Preset: PLA Glatte Konzentrische Bögen",
+    pFast: "Preset: Schnelle High-Flow-Welle",
+    pBolt: "Preset: Senkbohrung / Loch-Absatz",
+    advSum: "Erweiterte Einstellungen & Schutz",
+    lblMode: "Werkzeugweg-Modus", lblOrder: "Bahn-Reihenfolge",
+    algWave: "Konzentrische Wellenfronten", algArcs: "Glatte Konzentrische Bögen",
+    ordZz: "Zickzack (Wenig Leerfahrt)", ordMo: "Monoton (Gleichmäßig)",
+    lblStep: "Linienabstand (mm)", lblAnchor: "Anker-Überlappung (mm)",
+    lblAmp: "Wellen-Amplitude (mm)", lblFreq: "Wellen-Frequenz",
+    lblSpeed: "Wellen-Tempo (mm/s)", lblFlow: "Fluss-Faktor",
+    lblFan: "Bauteillüfter (%)", lblSpan: "Max. Spannweite (mm)",
+    lblBridges: "Auch ;TYPE:Bridge-Bereiche umschreiben",
+    notice: "<strong>PLA Empfohlen:</strong> Wellen-Überhänge brauchen starke Kühlung (100% Lüfter, 8–15 mm/s). Schwebende Inseln ohne Anker werden automatisch übersprungen.",
+    layer: "Schicht prüfen (Nur Vorschau):",
+    vmBoth: "Überlagerung: Vorher + Welle", vmWave: "Nachher: Nur Wellen", vmOrig: "Vorher: Nur Original",
+    fitView: "Einpassen",
+    legBelow: "Schicht darunter", legOrig: "Original-Überhang", legWave: "Wellen-Pfad", legSeed: "Ankerpunkt",
+    stMode: "Modus", stReg: "Bereiche", stSpan: "Max. Spanne", stPath: "Wellenpfad", stSaved: "Stützen gespart",
+    pillAll: (n) => n > 0 ? `Alle ${{n}} Überhang-Schichten konvertiert` : "Keine Überhänge gefunden",
+    expBtn: (n) => n > 0 ? `Kompletten G-Code exportieren (${{n}})` : "Kompletten G-Code exportieren",
+    exporting: "Exportiere G-Code...",
+    exported: (fn, kb, reg) => `G-Code exportiert! ${{fn}} (${{kb}} KB · ${{reg}} Bereiche konvertiert)`,
+    printerLbl: "Drucker im G-Code",
+    printerHint: "Exportierter G-Code bleibt an diesen Drucker gebunden. Zuerst für den Zieldrucker slicen."
+  }},
+  fr: {{
+    badge: "v{PLUGIN_VERSION} · G-Code Sans Supports",
+    flow: "<strong>Fonctionnement :</strong> 1. Déposez le <code>.gcode.3mf</code> ou <code>.gcode</code> &rarr; 2. Choisissez un Preset (<strong>pièce entière</strong>) &rarr; 3. Exportez.",
+    src: "1. Entrée G-Code (Tranché SANS Supports)",
+    dropzone: "Cliquez ou déposez un .gcode ou .gcode.3mf ici",
+    loadDemo: "Charger Démo",
+    demoLedge: "Démo : Porte-à-faux 90° (14mm)",
+    demoHole: "Démo : Lamage de vis (M4)",
+    demoArch: "Démo : Pont plat large (28mm)",
+    pipeBadge: "<strong>Slicing Pipeline Prêt (Optionnel) :</strong> Pour l'appliquer automatiquement à l'export/impression, activez ce plugin dans <em>Processus → Autres → Plugins Slicing Pipeline / Post-traitement</em> (mode Avancé). Pour prévisualiser les ondes, déposez le fichier ci-dessus.",
+    pipeDone: (n, fn) => `<strong>Slicing Pipeline Exécuté !</strong> <strong>${{n}}</strong> zone(s) de porte-à-faux réécrite(s) dans <code>${{escapeHtml(fn)}}</code>.`,
+    preset: "2. Preset Rapide (Pièce Entière)",
+    scopeHint: "Appliqué automatiquement à toutes les couches en porte-à-faux et au pipeline.",
+    pSafe: "Preset : Onde Sûre PLA (Recommandé)",
+    pArcs: "Preset : Arcs Concentriques Doux PLA",
+    pFast: "Preset : Onde Rapide Haut Débit",
+    pBolt: "Preset : Lamage / Trou de Vis",
+    advSum: "Réglages Avancés et Sécurité",
+    lblMode: "Mode de Trajectoire", lblOrder: "Ordre des Passes",
+    algWave: "Fronts d'Onde Concentriques", algArcs: "Arcs Concentriques Doux",
+    ordZz: "ZigZag (Trajet Min)", ordMo: "Monotone (Uniforme)",
+    lblStep: "Pas Latéral (mm)", lblAnchor: "Chevauchement Ancrage (mm)",
+    lblAmp: "Amplitude Onde (mm)", lblFreq: "Fréquence Onde",
+    lblSpeed: "Vitesse Onde (mm/s)", lblFlow: "Multiplicateur Flux",
+    lblFan: "Ventilateur (%)", lblSpan: "Portée Max Sûre (mm)",
+    lblBridges: "Réécrire aussi les zones ;TYPE:Bridge",
+    notice: "<strong>PLA Recommandé :</strong> Les porte-à-faux en onde nécessitent un refroidissement rapide (100%, 8–15 mm/s). Les îlots flottants sans ancrage sont ignorés.",
+    layer: "Inspecter la Couche (Aperçu) :",
+    vmBoth: "Superposer : Avant + Onde", vmWave: "Après : Ondes Seules", vmOrig: "Avant : Original Seul",
+    fitView: "Ajuster Vue",
+    legBelow: "Couche Inférieure", legOrig: "Porte-à-faux Original", legWave: "Trajectoire Onde", legSeed: "Ancrage",
+    stMode: "Mode", stReg: "Zones Converties", stSpan: "Portée Max", stPath: "Trajet Onde", stSaved: "Support Économisé",
+    pillAll: (n) => n > 0 ? `Toutes les ${{n}} couches converties` : "Aucun porte-à-faux détecté",
+    expBtn: (n) => n > 0 ? `Exporter G-Code Complet (${{n}})` : "Exporter G-Code Complet",
+    exporting: "Exportation G-Code...",
+    exported: (fn, kb, reg) => `G-Code exporté ! ${{fn}} (${{kb}} KB · ${{reg}} zones converties)`,
+    printerLbl: "Imprimante du G-Code",
+    printerHint: "Le G-code exporté reste lié à cette imprimante. Tranchez d'abord pour l'imprimante cible."
+  }},
+  zh: {{
+    badge: "v{PLUGIN_VERSION} · 无支撑波浪悬空 G-Code",
+    flow: "<strong>使用方法：</strong> 1. 拖入已切片的 <code>.gcode.3mf</code> 或 <code>.gcode</code> &rarr; 2. 选择预设（<strong>应用于整个模型</strong>） &rarr; 3. 导出。",
+    src: "1. G-Code 输入（关闭支撑切片）",
+    dropzone: "点击或拖放已切片的 .gcode / .gcode.3mf 文件",
+    loadDemo: "加载示例",
+    demoLedge: "示例：90° 悬臂平台 (14mm)",
+    demoHole: "示例：螺栓沉孔台阶 (M4)",
+    demoArch: "示例：宽平桥拱 (28mm)",
+    pipeBadge: "<strong>切片管线已就绪（可选）：</strong>如需在导出 G-code 或打印时自动应用，请在<em>工艺 → 其他 → 切片管线/后处理插件</em>（高级模式）中启用此插件；也可在上方拖入文件预览波浪路径。",
+    pipeDone: (n, fn) => `<strong>切片管线已执行！</strong>已在 <code>${{escapeHtml(fn)}}</code> 中重写 <strong>${{n}}</strong> 处悬垂区域。`,
+    preset: "2. 快速预设（整个模型）",
+    scopeHint: "一键预设自动应用于所有悬空层与切片管线。",
+    pSafe: "预设：PLA 安全波浪（推荐）",
+    pArcs: "预设：PLA 平滑同心弧",
+    pFast: "预设：高速高流量冷却波浪",
+    pBolt: "预设：沉孔 / 孔位台阶",
+    advSum: "高级参数与安全保护",
+    lblMode: "路径模式", lblOrder: "路径顺序",
+    algWave: "同心波浪前沿", algArcs: "平滑同心圆弧",
+    ordZz: "之字形（最少空驶）", ordMo: "单向（均匀）",
+    lblStep: "线间距 (mm)", lblAnchor: "锚点重叠 (mm)",
+    lblAmp: "波浪振幅 (mm)", lblFreq: "波浪频率",
+    lblSpeed: "打印速度 (mm/s)", lblFlow: "流量倍率",
+    lblFan: "散热风扇 (%)", lblSpan: "最大安全跨度 (mm)",
+    lblBridges: "同时重写 ;TYPE:Bridge 区域",
+    notice: "<strong>推荐使用 PLA：</strong>波浪悬空依赖快速冷却（100% 风扇，8–15 mm/s）。无侧边锚点的悬空孤岛将自动跳过以保证安全。",
+    layer: "检查图层（仅预览）：",
+    vmBoth: "叠加：原始 + 波浪", vmWave: "之后：仅波浪路径", vmOrig: "之前：仅原始路径",
+    fitView: "适应视图",
+    legBelow: "下方支撑层", legOrig: "原始悬空", legWave: "波浪路径", legSeed: "锚点起点",
+    stMode: "模式", stReg: "已转换区域", stSpan: "最大跨度", stPath: "波浪路径", stSaved: "预计省料",
+    pillAll: (n) => n > 0 ? `已自动转换全部 ${{n}} 个悬空层` : "未检测到悬空层",
+    expBtn: (n) => n > 0 ? `导出完整 G-Code（${{n}} 层）` : "导出完整 G-Code",
+    exporting: "正在导出 G-Code...",
+    exported: (fn, kb, reg) => `已导出 ${{fn}}（${{kb}} KB · ${{reg}} 个区域）`,
+    printerLbl: "G-Code 打印机",
+    printerHint: "导出的 G-code 仅适用于此打印机，请先在目标打印机上切片。"
+  }},
+  ja: {{
+    badge: "v{PLUGIN_VERSION} · サポート不要 G-Code",
+    flow: "<strong>使い方：</strong> 1. スライス済み <code>.gcode.3mf</code> / <code>.gcode</code> を投入 &rarr; 2. プリセット選択（<strong>モデル全体に適用</strong>） &rarr; 3. エクスポート。",
+    src: "1. G-Code 入力（サポートOFFでスライス）",
+    dropzone: "スライス済み .gcode または .gcode.3mf をクリック／ドロップ",
+    loadDemo: "デモ読込",
+    demoLedge: "デモ：90°片持ち張り出し (14mm)",
+    demoHole: "デモ：ボルト座ぐり段差 (M4)",
+    demoArch: "デモ：ワイドフラットブリッジ (28mm)",
+    pipeBadge: "<strong>スライスパイプライン準備完了（任意）：</strong>エクスポートや印刷時に自動適用するには、<em>プロセス → その他 → スライスパイプライン／後処理プラグイン</em>（詳細モード）で有効にしてください。上のエリアで波パスの事前確認も可能です。",
+    pipeDone: (n, fn) => `<strong>スライスパイプライン実行完了！</strong><code>${{escapeHtml(fn)}}</code> のオーバーハング領域 <strong>${{n}}</strong> 箇所を変換しました。`,
+    preset: "2. クイックプリセット（モデル全体）",
+    scopeHint: "すべてのオーバーハング層とスライスパイプラインに自動適用されます。",
+    pSafe: "プリセット：PLA 安全ウェーブ（推奨）",
+    pArcs: "プリセット：PLA 滑らか同心円弧",
+    pFast: "プリセット：高速ハイフロー冷却ウェーブ",
+    pBolt: "プリセット：ボルト座ぐり・穴段差",
+    advSum: "詳細チューニングと安全ガード",
+    lblMode: "ツールパス方式", lblOrder: "パス順序",
+    algWave: "同心ウェーブフロント", algArcs: "滑らか同心円弧",
+    ordZz: "ジグザグ（移動最小）", ordMo: "単方向（均一）",
+    lblStep: "ステップ間隔 (mm)", lblAnchor: "アンカー重なり (mm)",
+    lblAmp: "波の振幅 (mm)", lblFreq: "波の周波数",
+    lblSpeed: "波速度 (mm/s)", lblFlow: "流量倍率",
+    lblFan: "冷却ファン (%)", lblSpan: "最大安全スパン (mm)",
+    lblBridges: ";TYPE:Bridge 領域も変換する",
+    notice: "<strong>PLA 推奨：</strong>ウェーブオーバーハングは急速冷却（ファン100%、8–15 mm/s）が重要です。側面アンカーのない浮島は安全のため自動スキップされます。",
+    layer: "レイヤー確認（プレビューのみ）：",
+    vmBoth: "重ね表示：元 + 波", vmWave: "変換後：波パスのみ", vmOrig: "変換前：元パスのみ",
+    fitView: "全体表示",
+    legBelow: "下の支持層", legOrig: "元のオーバーハング", legWave: "ウェーブパス", legSeed: "アンカー起点",
+    stMode: "モード", stReg: "変換領域", stSpan: "最大スパン", stPath: "波パス長", stSaved: "サポート節約",
+    pillAll: (n) => n > 0 ? `全 ${{n}} 層を自動変換済み` : "オーバーハング層なし",
+    expBtn: (n) => n > 0 ? `完全 G-Code をエクスポート (${{n}} 層)` : "完全 G-Code をエクスポート",
+    exporting: "G-Code エクスポート中...",
+    exported: (fn, kb, reg) => `エクスポート完了: ${{fn}} (${{kb}} KB · ${{reg}} 領域)`,
+    printerLbl: "G-Code プリンター",
+    printerHint: "出力された G-code はこのプリンター専用です。別機種の場合は先にスライスしてください。"
+  }}
 }};
 
 let state = {{
   demo_id: "ledge_90deg",
   gcode_b64: "",
+  source_filename: "",
   algorithm: "concentric_wave",
   pattern_order: "zigzag",
   wave_step_mm: 0.36,
@@ -1246,11 +1968,11 @@ function drawInspector() {{
   }});
 }}
 
-function triggerDownload(b64, filename) {{
+function triggerDownload(b64, filename, is3mf) {{
   const bin = atob(b64);
   const arr = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-  const blob = new Blob([arr], {{ type: "text/plain" }});
+  const blob = new Blob([arr], {{ type: is3mf ? "application/octet-stream" : "text/plain" }});
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url; a.download = filename;
@@ -1258,13 +1980,41 @@ function triggerDownload(b64, filename) {{
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }}
 
+let lastPipelineSeq = 0;
+function updatePipelineBadgeFromRes() {{
+  const pb = document.getElementById("t_pipe_badge");
+  if (!pb) return;
+  const langEl = document.getElementById("langSel");
+  const l = I18N[(langEl && langEl.value) || "en"] || I18N.en;
+  if (lastRes && lastRes.pipeline_auto && typeof l.pipeDone === "function") {{
+    const n = (lastRes.stats && lastRes.stats.regions_converted) || 0;
+    const fn = lastRes.pipeline_file || lastRes.filename || "exported.gcode";
+    pb.innerHTML = l.pipeDone(n, fn);
+  }} else {{
+    pb.innerHTML = l.pipeBadge;
+  }}
+}}
+
 function handleHostResponse(raw) {{
   const data = (typeof raw === "string") ? JSON.parse(raw) : raw;
+  if (data && data.pipeline_noop) {{
+    if (data.pipeline_seq) lastPipelineSeq = Math.max(lastPipelineSeq, data.pipeline_seq);
+    return;
+  }}
   if (!data || !data.ok) {{
+    const btnExp = document.getElementById("btnExport");
+    if (btnExp) {{ btnExp.disabled = false; updateScopeBadges(); }}
+    hideExportToast();
     document.getElementById("statsBox").textContent = "Error: " + (data && data.error ? data.error : "Unknown");
     return;
   }}
   lastRes = data;
+  if (data.pipeline_auto) {{
+    if (data.pipeline_seq) lastPipelineSeq = Math.max(lastPipelineSeq, data.pipeline_seq);
+    const dzEl = document.getElementById("dropzone");
+    if (dzEl && data.pipeline_file) dzEl.textContent = "Pipeline: " + data.pipeline_file;
+  }}
+  updatePipelineBadgeFromRes();
   const sel = document.getElementById("layerSel");
   const prevVal = sel.value;
   sel.innerHTML = "";
@@ -1274,21 +2024,35 @@ function handleHostResponse(raw) {{
     opt.textContent = `Layer #${{lp.layer}} (Z=${{lp.z}} mm) - ${{lp.converted}} region(s)`;
     sel.appendChild(opt);
   }});
-  if (prevVal && sel.options[parseInt(prevVal, 10)]) sel.value = prevVal;
+  if (prevVal && sel.options[parseInt(prevVal, 10)]) {{
+    sel.value = prevVal;
+  }} else {{
+    const firstConv = (data.layer_previews || []).findIndex(lp => (lp.converted || 0) > 0);
+    if (firstConv >= 0) sel.value = String(firstConv);
+  }}
+  const btnExp = document.getElementById("btnExport");
+  if (data.already_processed) {{
+    if (btnExp) {{ btnExp.disabled = true; btnExp.textContent = "Already Processed"; }}
+    const pill = document.getElementById("scopePill");
+    if (pill) {{ pill.textContent = "Already processed — load original .gcode"; pill.classList.add("empty"); }}
+    const warnMsg = (data.warnings && data.warnings[0]) || "This G-code was already processed. Load the original .gcode.";
+    showExportToast(warnMsg, false, 8000, true);
+  }} else {{
+    if (btnExp) btnExp.disabled = false;
+    updateScopeBadges();
+  }}
 
-  const st = data.stats || {{}};
-  document.getElementById("statsBox").innerHTML =
-    `<span>Mode: <strong>${{data.extrusion_mode}}</strong></span>` +
-    `<span>Regions Rewritten: <strong>${{st.regions_converted}}</strong></span>` +
-    `<span>Max Span: <strong>${{st.max_span_mm}} mm</strong></span>` +
-    `<span>Wave Path: <strong>${{st.wave_path_mm}} mm</strong></span>` +
-    `<span>Est. Support Saved: <strong>~${{st.est_support_saved_g}} g</strong></span>` +
-    `<span>${{st.elapsed_ms}} ms</span>`;
+  updatePrinterBadge();
+  renderStatsBar();
   document.getElementById("warnBox").textContent = (data.warnings && data.warnings.length) ? data.warnings[0] : "";
   drawInspector();
 
   if (data.download_ready && data.b64_gcode) {{
-    triggerDownload(data.b64_gcode, data.filename || "wave_overhang_processed.gcode");
+    const fname = data.filename || (data.is_3mf ? "wave_overhang_processed.gcode.3mf" : "wave_overhang_processed.gcode");
+    triggerDownload(data.b64_gcode, fname, !!data.is_3mf);
+    const kb = Math.max(1, Math.round((data.b64_gcode.length * 0.75) / 1024));
+    const l = I18N[document.getElementById("langSel").value] || I18N.en;
+    showExportToast(l.exported(fname, kb, (data.stats && data.stats.regions_converted) || 0), false, 6500);
   }}
 }}
 
@@ -1308,11 +2072,48 @@ document.getElementById("btnResetView").onclick = () => {{ pan = {{ x: 0, y: 0, 
 document.getElementById("btnLoadDemo").onclick = () => {{
   state.demo_id = document.getElementById("demoSel").value;
   state.gcode_b64 = "";
+  state.source_filename = "";
   document.getElementById("dropzone").textContent = "Active: Built-in Demo (" + state.demo_id + ")";
   schedulePreview();
 }};
 
-document.getElementById("btnApplyPreset").onclick = () => {{
+function escapeHtml(s) {{
+  return String(s || "").replace(/[&<>"']/g, (c) => ({{ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }}[c]));
+}}
+
+function updatePrinterBadge() {{
+  const el = document.getElementById("printerBadge");
+  if (!el) return;
+  const hm = (lastRes && lastRes.header_meta) ? lastRes.header_meta : null;
+  if (!hm || !hm.printer_model) {{
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }}
+  const l = I18N[document.getElementById("langSel").value] || I18N.en;
+  const parts = [hm.printer_model];
+  if (hm.nozzle_diameter) parts.push(hm.nozzle_diameter + " mm");
+  if (hm.filament_type) parts.push(hm.filament_type);
+  if (lastRes && lastRes.is_3mf) parts.push(".gcode.3mf (Print Ready)");
+  el.innerHTML =
+    `<div class="pb-main">${{escapeHtml(l.printerLbl)}}: ${{escapeHtml(parts.join(" · "))}}</div>` +
+    `<div class="pb-sub">${{escapeHtml(l.printerHint)}}</div>`;
+  el.style.display = "block";
+}}
+
+function updateScopeBadges() {{
+  const l = I18N[document.getElementById("langSel").value] || I18N.en;
+  const n = (lastRes && lastRes.layer_previews) ? lastRes.layer_previews.length : 0;
+  const pill = document.getElementById("scopePill");
+  if (pill) {{
+    pill.textContent = l.pillAll(n);
+    pill.classList.toggle("empty", n === 0);
+  }}
+  const btn = document.getElementById("btnExport");
+  if (btn) btn.textContent = l.expBtn(n);
+}}
+
+document.getElementById("presetSel").onchange = () => {{
   const p = PRESETS[document.getElementById("presetSel").value];
   if (!p) return;
   Object.assign(state, p);
@@ -1320,18 +2121,121 @@ document.getElementById("btnApplyPreset").onclick = () => {{
   schedulePreview();
 }};
 
+document.getElementById("btnPrevLayer").onclick = () => {{
+  const sel = document.getElementById("layerSel");
+  if (!sel || sel.options.length === 0) return;
+  const idx = Math.max(0, (parseInt(sel.value, 10) || 0) - 1);
+  sel.value = String(idx);
+  drawInspector();
+}};
+
+document.getElementById("btnNextLayer").onclick = () => {{
+  const sel = document.getElementById("layerSel");
+  if (!sel || sel.options.length === 0) return;
+  const idx = Math.min(sel.options.length - 1, (parseInt(sel.value, 10) || 0) + 1);
+  sel.value = String(idx);
+  drawInspector();
+}};
+
+let _toastTimer = null;
+function showExportToast(msg, working, autoHideMs, isWarn) {{
+  const el = document.getElementById("exportToast");
+  const txt = document.getElementById("exportToastMsg");
+  if (!el || !txt) return;
+  if (_toastTimer) {{ clearTimeout(_toastTimer); _toastTimer = null; }}
+  txt.textContent = msg;
+  el.classList.toggle("working", !!working);
+  el.classList.toggle("warn", !!isWarn);
+  el.classList.add("show");
+  if (autoHideMs > 0) {{
+    _toastTimer = setTimeout(() => {{ el.classList.remove("show"); }}, autoHideMs);
+  }}
+}}
+function hideExportToast() {{
+  const el = document.getElementById("exportToast");
+  if (el) el.classList.remove("show");
+  if (_toastTimer) {{ clearTimeout(_toastTimer); _toastTimer = null; }}
+}}
+document.getElementById("btnCloseToast").onclick = hideExportToast;
+
 document.getElementById("btnExport").onclick = () => {{
   syncState();
+  const l = I18N[document.getElementById("langSel").value] || I18N.en;
+  const btn = document.getElementById("btnExport");
+  if (btn) {{ btn.disabled = true; btn.textContent = l.exporting; }}
+  showExportToast(l.exporting, true, 0);
   sendHost({{ action: "export_gcode", params: state }});
 }};
 
-document.getElementById("langSel").onchange = () => {{
+function renderStatsBar() {{
+  if (!lastRes) return;
+  const langEl = document.getElementById("langSel");
+  const l = I18N[(langEl && langEl.value) || "en"] || I18N.en;
+  const st = lastRes.stats || {{}};
+  const hm = lastRes.header_meta || {{}};
+  const sb = document.getElementById("statsBox");
+  if (!sb) return;
+  const printerStat = hm.printer_model ? `<span>${{l.printerLbl || "Printer"}}: <strong>${{escapeHtml(hm.printer_model)}}</strong></span>` : "";
+  sb.innerHTML =
+    printerStat +
+    `<span>${{l.stMode}}: <strong>${{lastRes.extrusion_mode || ""}}</strong></span>` +
+    `<span>${{l.stReg}}: <strong>${{st.regions_converted ?? 0}}</strong></span>` +
+    `<span>${{l.stSpan}}: <strong>${{st.max_span_mm ?? 0}} mm</strong></span>` +
+    `<span>${{l.stPath}}: <strong>${{st.wave_path_mm ?? 0}} mm</strong></span>` +
+    `<span>${{l.stSaved}}: <strong>~${{st.est_support_saved_g ?? 0}} g</strong></span>` +
+    `<span>${{st.elapsed_ms ?? 0}} ms</span>`;
+}}
+
+function applyLang() {{
   const l = I18N[document.getElementById("langSel").value] || I18N.en;
-  document.getElementById("t_src").textContent = l.src;
-  document.getElementById("t_preset").textContent = l.preset;
-  document.getElementById("t_cool").textContent = l.cool;
-  document.getElementById("t_layer").textContent = l.layer;
-}};
+  const setTxt = (id, v) => {{ const el = document.getElementById(id); if (el && v != null) el.textContent = v; }};
+  const setHtml = (id, v) => {{ const el = document.getElementById(id); if (el && v != null) el.innerHTML = v; }};
+  setTxt("t_badge", l.badge);
+  setHtml("t_flow", l.flow);
+  setTxt("t_src", l.src);
+  if (!state.source_filename) setTxt("dropzone", l.dropzone);
+  setTxt("btnLoadDemo", l.loadDemo);
+  setTxt("opt_demo_ledge", l.demoLedge);
+  setTxt("opt_demo_hole", l.demoHole);
+  setTxt("opt_demo_arch", l.demoArch);
+  updatePipelineBadgeFromRes();
+  setTxt("t_preset", l.preset);
+  setTxt("t_scope_hint", l.scopeHint);
+  setTxt("opt_p_safe", l.pSafe);
+  setTxt("opt_p_arcs", l.pArcs);
+  setTxt("opt_p_fast", l.pFast);
+  setTxt("opt_p_bolt", l.pBolt);
+  setTxt("t_adv_sum", l.advSum);
+  setTxt("lbl_mode", l.lblMode);
+  setTxt("lbl_order", l.lblOrder);
+  setTxt("opt_alg_wave", l.algWave);
+  setTxt("opt_alg_arcs", l.algArcs);
+  setTxt("opt_ord_zz", l.ordZz);
+  setTxt("opt_ord_mo", l.ordMo);
+  setTxt("lbl_step", l.lblStep);
+  setTxt("lbl_anchor", l.lblAnchor);
+  setTxt("lbl_amp", l.lblAmp);
+  setTxt("lbl_freq", l.lblFreq);
+  setTxt("lbl_speed", l.lblSpeed);
+  setTxt("lbl_flow", l.lblFlow);
+  setTxt("lbl_fan", l.lblFan);
+  setTxt("lbl_span", l.lblSpan);
+  setTxt("lbl_bridges", l.lblBridges);
+  setHtml("t_notice", l.notice);
+  setTxt("t_layer", l.layer);
+  setTxt("opt_vm_both", l.vmBoth);
+  setTxt("opt_vm_wave", l.vmWave);
+  setTxt("opt_vm_orig", l.vmOrig);
+  setTxt("btnResetView", l.fitView);
+  setTxt("leg_below", l.legBelow);
+  setTxt("leg_orig", l.legOrig);
+  setTxt("leg_wave", l.legWave);
+  setTxt("leg_seed", l.legSeed);
+  updateScopeBadges();
+  updatePrinterBadge();
+  renderStatsBar();
+}}
+document.getElementById("langSel").onchange = applyLang;
 
 const dz = document.getElementById("dropzone");
 const fi = document.getElementById("fileInput");
@@ -1341,15 +2245,26 @@ dz.ondragleave = () => {{ dz.style.borderColor = ""; }};
 dz.ondrop = (e) => {{ e.preventDefault(); dz.style.borderColor = ""; if (e.dataTransfer.files[0]) loadGcodeFile(e.dataTransfer.files[0]); }};
 fi.onchange = () => {{ if (fi.files[0]) loadGcodeFile(fi.files[0]); }};
 
+function arrayBufferToBase64(buf) {{
+  const bytes = new Uint8Array(buf);
+  const chunk = 0x8000;
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += chunk) {{
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }}
+  return btoa(bin);
+}}
+
 function loadGcodeFile(file) {{
   const r = new FileReader();
   r.onload = () => {{
-    const txt = String(r.result || "");
-    state.gcode_b64 = btoa(unescape(encodeURIComponent(txt)));
+    state.gcode_b64 = arrayBufferToBase64(r.result);
+    state.source_filename = file.name || "";
     dz.textContent = "Loaded: " + file.name + " (" + Math.round(file.size / 1024) + " KB)";
+    document.getElementById("layerSel").innerHTML = "";
     schedulePreview();
   }};
-  r.readAsText(file);
+  r.readAsArrayBuffer(file);
 }}
 
 const cv = document.getElementById("inspectCanvas");
@@ -1369,7 +2284,19 @@ cv.onwheel = (e) => {{
 }};
 window.addEventListener("resize", drawInspector);
 
-setTimeout(schedulePreview, 120);
+function checkPipelineUpdate() {{
+  if (state.gcode_b64) return;
+  sendHost({{ action: "check_pipeline", params: {{ last_seq: lastPipelineSeq }} }});
+}}
+window.addEventListener("focus", checkPipelineUpdate);
+document.addEventListener("visibilitychange", () => {{ if (!document.hidden) checkPipelineUpdate(); }});
+setInterval(checkPipelineUpdate, 2500);
+
+try {{ const _bl = (navigator.language || "en").toLowerCase().slice(0, 2); if (I18N[_bl]) document.getElementById("langSel").value = _bl; applyLang(); }} catch(_e) {{}}
+setTimeout(() => {{
+  syncState();
+  sendHost({{ action: "preview", params: Object.assign({{}}, state, {{ boot_check: true }}) }});
+}}, 120);
 </script>
 </body>
 </html>"""
@@ -1380,6 +2307,8 @@ setTimeout(schedulePreview, 120);
 # ---------------------------------------------------------------------------
 _ENGINE = WaveOverhangEngine()
 _DOCK_HANDLE: Any = None
+_LAST_PIPELINE_RES: Optional[Dict[str, Any]] = None
+_LAST_PIPELINE_SEQ: int = 0
 
 
 def get_html() -> str:
@@ -1396,14 +2325,39 @@ def _dispatch_message(raw: Any, post_fn: Any) -> Dict[str, Any]:
         action = str(data.get("action") or "preview")
         params = data.get("params") or {}
 
+        if action == "check_pipeline":
+            last_seq = int(params.get("last_seq") or 0)
+            if _LAST_PIPELINE_RES is not None and _LAST_PIPELINE_SEQ > last_seq:
+                res = dict(_LAST_PIPELINE_RES)
+            else:
+                res = {"ok": True, "pipeline_noop": True, "pipeline_seq": _LAST_PIPELINE_SEQ}
+            try:
+                post_fn(res)
+            except Exception:
+                pass
+            return res
+
+        if isinstance(params, dict):
+            _PIPELINE_CFG.clear()
+            for _k, _v in params.items():
+                if _k not in ("gcode_b64", "source_filename", "demo_id", "boot_check"):
+                    _PIPELINE_CFG[_k] = _v
+
         gcode_b64 = params.get("gcode_b64") or ""
+        is_export = action == "export_gcode"
         if isinstance(gcode_b64, str) and len(gcode_b64) > 16:
-            gcode_text = base64.b64decode(gcode_b64).decode("utf-8", errors="ignore")
+            raw_bytes = base64.b64decode(gcode_b64)
+            src_fn = str(params.get("source_filename") or "").lower()
+            if raw_bytes[:4] == b"PK\x03\x04" or src_fn.endswith(".3mf"):
+                res = _ENGINE.process_gcode_3mf(raw_bytes, params, include_output=is_export)
+            else:
+                gcode_text = raw_bytes.decode("utf-8", errors="ignore")
+                res = _ENGINE.process_gcode(gcode_text, params, include_output=is_export)
+        elif (not is_export) and params.get("boot_check") and _LAST_PIPELINE_RES is not None:
+            res = dict(_LAST_PIPELINE_RES)
         else:
             gcode_text = generate_demo_gcode(str(params.get("demo_id") or "ledge_90deg"))
-
-        is_export = action == "export_gcode"
-        res = _ENGINE.process_gcode(gcode_text, params, include_output=is_export)
+            res = _ENGINE.process_gcode(gcode_text, params, include_output=is_export)
         if is_export:
             res["download_ready"] = True
     except Exception as exc:
@@ -1462,6 +2416,13 @@ def _close_dock() -> None:
 
 
 _ScriptBase = getattr(getattr(orca, "script", None), "ScriptPluginCapabilityBase", object) if orca else object
+_SlicingBase = (
+    orca.slicing.SlicingPipelineCapabilityBase
+    if (orca and hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapabilityBase"))
+    else object
+)
+_PIPELINE_CFG: Dict[str, Any] = {}
+
 _PagesBase = getattr(getattr(orca, "pages", None), "PagesPluginCapabilityBase", object) if orca else object
 _PluginBase = getattr(orca, "base", object) if orca else object
 
@@ -1499,12 +2460,106 @@ class WaveOverhangScriptCapability(_ScriptBase):
         return orca.ExecutionResult.success(f"{PLUGIN_NAME} v{PLUGIN_VERSION} ready.")
 
 
+class WaveOverhangPipelineCapability(_SlicingBase):
+    """Automatic OrcaSlicer Slicing Pipeline hook (psGCodePostProcess).
+    Runs silently on the slicing worker thread; never calls UI APIs."""
+
+    def get_name(self) -> str:
+        return PLUGIN_NAME
+
+    def execute(self, ctx: Any) -> Any:
+        def _res_ok(msg: str, extra: Optional[Dict[str, Any]] = None) -> Any:
+            if orca and hasattr(orca, "ExecutionResult"):
+                return orca.ExecutionResult.success(msg)
+            out = {"ok": True, "message": msg}
+            if extra:
+                out.update(extra)
+            return out
+
+        def _res_skip(msg: str) -> Any:
+            if orca and hasattr(orca, "ExecutionResult"):
+                if hasattr(orca.ExecutionResult, "skipped"):
+                    return orca.ExecutionResult.skipped(msg)
+                return orca.ExecutionResult.success(msg)
+            return {"ok": True, "skipped": True, "message": msg}
+
+        def _res_err(msg: str) -> Any:
+            if orca and hasattr(orca, "ExecutionResult"):
+                for fn_name in ("error", "failure", "fail"):
+                    if hasattr(orca.ExecutionResult, fn_name):
+                        return getattr(orca.ExecutionResult, fn_name)(msg)
+                return orca.ExecutionResult.success(msg)
+            return {"ok": False, "error": msg}
+
+        try:
+            step = getattr(ctx, "step", None)
+            gcode_path = str(getattr(ctx, "gcode_path", "") or "").strip()
+            target_step = None
+            if orca and hasattr(orca, "slicing") and hasattr(orca.slicing, "Step"):
+                target_step = getattr(orca.slicing.Step, "psGCodePostProcess", None)
+            elif isinstance(step, str):
+                target_step = "psGCodePostProcess"
+
+            is_post = (
+                (target_step is not None and step == target_step)
+                or ("gcodepostprocess" in str(step or "").lower())
+            )
+            if step is not None and not is_post:
+                return _res_skip("Skipped non-postprocess step")
+            if not gcode_path:
+                print(f"[WaveOverhangPipeline] empty gcode_path at step={step}")
+                return _res_skip("No gcode_path to process")
+
+            if not os.path.isfile(gcode_path):
+                print(f"[WaveOverhangPipeline] gcode_path not found: {gcode_path} (step={step})")
+                return _res_skip(f"gcode_path not found: {gcode_path}")
+
+            with open(gcode_path, "r", encoding="utf-8", errors="replace") as f:
+                raw_gcode = f.read()
+
+            cfg = dict(_PIPELINE_CFG) if _PIPELINE_CFG else dict(PRESETS["pla_safe_wave"])
+            eng = WaveOverhangEngine()
+            res = eng.process_gcode(raw_gcode, cfg, include_output=True)
+            global _LAST_PIPELINE_RES, _LAST_PIPELINE_SEQ
+            stats = res.get("stats") or {}
+            replaced = int(stats.get("regions_converted", 0))
+            skipped_isl = int(stats.get("islands_skipped", 0))
+            if res.get("ok"):
+                _LAST_PIPELINE_SEQ += 1
+                _snap = {k: v for k, v in res.items() if k != "b64_gcode"}
+                _snap["pipeline_auto"] = True
+                _snap["pipeline_seq"] = _LAST_PIPELINE_SEQ
+                _snap["pipeline_file"] = os.path.basename(str(getattr(ctx, "output_name", "") or gcode_path))
+                _LAST_PIPELINE_RES = _snap
+
+            if res.get("ok") and replaced > 0 and res.get("b64_gcode"):
+                patched = base64.b64decode(res["b64_gcode"]).decode("utf-8")
+                with open(gcode_path, "w", encoding="utf-8") as f:
+                    f.write(patched)
+            elif res.get("ok") and "Orca Wave Overhang Studio" not in raw_gcode[-400:]:
+                with open(gcode_path, "a", encoding="utf-8") as f:
+                    f.write(
+                        f"\n; Orca Wave Overhang Studio v{PLUGIN_VERSION} pipeline ran: "
+                        f"0 overhang regions converted (islands_skipped={skipped_isl})\n"
+                    )
+
+            msg = f"{PLUGIN_NAME} v{PLUGIN_VERSION}: {replaced} overhang region(s) converted."
+            print(f"[WaveOverhangPipeline] OK step={step} file={os.path.basename(gcode_path)} replaced={replaced} islands_skipped={skipped_isl}")
+            return _res_ok(msg, {"replaced": replaced})
+        except Exception as exc:
+            err = f"{PLUGIN_NAME} pipeline error: {exc}"
+            print(f"[WaveOverhangPipeline] ERROR: {err}")
+            return _res_err(err)
+
+
 if orca and hasattr(orca, "plugin"):
     @orca.plugin
     class OrcaWaveOverhangPlugin(_PluginBase):
         def register_capabilities(self) -> None:
             orca.register_capability(WaveOverhangScriptCapability)
             orca.register_capability(WaveOverhangPageCapability)
+            if hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapabilityBase"):
+                orca.register_capability(WaveOverhangPipelineCapability)
 
 
 # ---------------------------------------------------------------------------
@@ -1569,7 +2624,131 @@ def _run_self_tests() -> None:
     res_isl = eng.process_gcode(gc_island, PRESETS["pla_safe_wave"], include_output=True)
     assert res_isl["ok"] and res_isl["stats"]["regions_converted"] == 0 and res_isl["stats"]["islands_skipped"] >= 1
     print(f"PASS floating_island_guard  | skipped={res_isl['stats']['islands_skipped']} (zero mid-air paths)")
-    print("ALL 6 WAVE OVERHANG STUDIO v1.0.0 TESTS PASSED!")
+    # 7. Double-processing guard
+    res_dup = eng.process_gcode(out_m82, PRESETS["pla_safe_wave"], include_output=True)
+    assert res_dup["ok"] and res_dup.get("already_processed") is True and res_dup.get("b64_gcode", "") == ""
+    print(f"PASS double_process_guard   | blocked in {res_dup['stats']['elapsed_ms']:.1f}ms ({res_dup['stats']['regions_converted']} existing blocks)")
+    # 8. Printer CONFIG_BLOCK metadata & smart export filename
+    gc_cfg = (
+        generate_demo_gcode("ledge_90deg")
+        + "; CONFIG_BLOCK_START\n"
+        + "; printer_model = Anycubic Kobra X\n"
+        + "; printer_settings_id = Anycubic Kobra 4\n"
+        + "; nozzle_diameter = 0.4\n"
+        + "; filament_type = PLA;PLA\n"
+        + "; CONFIG_BLOCK_END\n"
+    )
+    cfg_with_name = dict(PRESETS["pla_safe_wave"])
+    cfg_with_name["source_filename"] = "Deflector+Kobra+4_plate(01)_PLA_0.12_59m34s.gcode"
+    res_cfg = eng.process_gcode(gc_cfg, cfg_with_name, include_output=False)
+    hm = res_cfg["header_meta"]
+    assert hm["printer_model"] == "Anycubic Kobra 4", f"Bad printer_model: {hm}"
+    assert hm["nozzle_diameter"] == "0.4", f"Bad nozzle_diameter: {hm}"
+    assert hm["filament_type"] == "PLA", f"Bad filament_type: {hm}"
+    assert res_cfg["filename"] == "Deflector+Kobra+4_plate(01)_PLA_0.12_59m34s_wave.gcode", f"Bad filename: {res_cfg['filename']}"
+    print(f"PASS printer_meta_filename  | {hm['printer_model']} · {hm['nozzle_diameter']}mm · {hm['filament_type']} -> {res_cfg['filename']}")
+    # 9. Sliced .gcode.3mf round-trip (preserves metadata + updates MD5 + keeps Print button ready)
+    buf_3mf = io.BytesIO()
+    orig_gc_bytes = gc_cfg.encode("utf-8")
+    with zipfile.ZipFile(buf_3mf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("Metadata/slice_info.config", "<config><plate/></config>")
+        zf.writestr("Metadata/plate_1.png", b"\x89PNG\r\n\x1a\n")
+        zf.writestr("Metadata/plate_1.gcode", orig_gc_bytes)
+        zf.writestr("Metadata/plate_1.gcode.md5", hashlib.md5(orig_gc_bytes).hexdigest().encode("ascii"))
+    cfg_3mf = dict(PRESETS["pla_safe_wave"])
+    cfg_3mf["source_filename"] = "Deflector_Kobra_4.gcode.3mf"
+    res_3mf = eng.process_gcode_3mf(buf_3mf.getvalue(), cfg_3mf, include_output=True)
+    assert res_3mf["ok"] and res_3mf["is_3mf"] is True
+    assert res_3mf["filename"] == "Deflector_Kobra_4_wave.gcode.3mf", f"Bad 3mf filename: {res_3mf['filename']}"
+    assert res_3mf["header_meta"]["printer_model"] == "Anycubic Kobra 4"
+    out_3mf_bytes = base64.b64decode(res_3mf["b64_gcode"])
+    with zipfile.ZipFile(io.BytesIO(out_3mf_bytes), "r") as zout:
+        names = set(zout.namelist())
+        assert {"[Content_Types].xml", "Metadata/slice_info.config", "Metadata/plate_1.png", "Metadata/plate_1.gcode", "Metadata/plate_1.gcode.md5"} <= names
+        new_gc = zout.read("Metadata/plate_1.gcode")
+        new_md5 = zout.read("Metadata/plate_1.gcode.md5").decode("ascii").strip()
+        assert b";WAVE_OVERHANG_START" in new_gc
+        assert new_md5 == hashlib.md5(new_gc).hexdigest(), "MD5 mismatch in .gcode.3mf!"
+    print(f"PASS gcode_3mf_roundtrip    | {res_3mf['filename']} · MD5 verified · metadata preserved")
+    # 10. Unsliced .3mf guard (returns helpful error)
+    buf_unsliced = io.BytesIO()
+    with zipfile.ZipFile(buf_unsliced, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("3D/3dmodel.model", "<model/>")
+    res_unsliced = eng.process_gcode_3mf(buf_unsliced.getvalue(), PRESETS["pla_safe_wave"], include_output=False)
+    assert not res_unsliced["ok"] and "Export plate sliced file" in res_unsliced["error"]
+    print("PASS unsliced_3mf_guard     | helpful error shown when .3mf has no sliced G-code")
+    # 11. Print-quality guardrails: thin bridge skip, micro-span skip, intra-block retract & exact exit XY return
+    gc_qual = (
+        "; layer_height = 0.2\n; line_width = 0.42\n; retraction_length = 0.8\n; retraction_speed = 40\nM83\n"
+        ";LAYER_CHANGE\n;Z:0.20\n;TYPE:Outer wall\n"
+        "G0 X10 Y10\nG1 X40 Y10 E1.0\nG1 X40 Y20 E0.4\nG1 X10 Y20 E1.0\nG1 X10 Y10 E0.4\n"
+        ";LAYER_CHANGE\n;Z:0.40\n;TYPE:Bridge\n"
+        # Thin 1-line 0.42mm bridge (must be SKIPPED so tensioned bridge stays intact)
+        "G0 X10 Y25\nG1 X40 Y25 E1.0\n"
+        ";TYPE:Overhang wall\n"
+        # Micro 0.4mm embossed text overhang (must be SKIPPED)
+        "G0 X12 Y20.3\nG1 X18 Y20.3 E0.2\n"
+        ";TYPE:Overhang wall\n"
+        # Real wide solid 10x8mm overhang ending at X35 Y28 (must be converted + return to X35 Y28)
+        + "".join(
+            f"G0 X25 Y{20.0 + k*0.4:.2f}\nG1 X35 Y{20.0 + k*0.4:.2f} E0.4\n"
+            for k in range(21)
+        )
+        + "G0 X35 Y28\n"
+        ";TYPE:Outer wall\n"
+        "G1 X36 Y30 E0.05\n"
+    )
+    res_q = eng.process_gcode(gc_qual, PRESETS["pla_safe_wave"], include_output=True)
+    assert res_q["ok"] and res_q["stats"]["regions_converted"] == 1, f"Expected exactly 1 wide region converted, got {res_q['stats']}"
+    out_q = base64.b64decode(res_q["b64_gcode"]).decode("utf-8")
+    assert "G0 X35.000 Y28.000 F9000" in out_q, "Missing exact return-to-exit XY before ;WAVE_OVERHANG_END!"
+    assert "G1 E-0.8000 F2400" in out_q, "Missing parsed retraction on long intra-block travel!"
+    print("PASS print_quality_guards   | thin-bridge & micro-text skipped · retract + exact exit XY verified")
+    # 12. Universal printer adaptation (Bowden 5.5mm, Firmware Retract G10/G11, 0.8mm nozzle %, Bambu M106 P0, travel_speed)
+    gc_bowden = (
+        "; layer_height = 0.3\n; nozzle_diameter = 0.8\n; line_width = 105%\n"
+        "; retraction_length = 5.5;5.5\n; retraction_speed = 45\n; deretraction_speed = 35\n; travel_speed = 250\nM83\n"
+        "M106 P0 S128\n"
+        ";LAYER_CHANGE\n;Z:0.30\n;TYPE:Outer wall\n"
+        "G0 X10 Y10\nG1 X40 Y10 E2.0\nG1 X40 Y20 E0.8\nG1 X10 Y20 E2.0\nG1 X10 Y10 E0.8\n"
+        ";LAYER_CHANGE\n;Z:0.60\n;TYPE:Overhang wall\n"
+        + "".join(f"G0 X20 Y{20.0 + k*0.8:.2f}\nG1 X36 Y{20.0 + k*0.8:.2f} E1.2\n" for k in range(12))
+        + "G0 X36 Y29\n"
+    )
+    res_b = eng.process_gcode(gc_bowden, PRESETS["pla_safe_wave"], include_output=True)
+    assert res_b["ok"] and res_b["stats"]["regions_converted"] == 1
+    assert abs(res_b["header_meta"]["line_width"] - 0.84) < 0.01, f"Bad 0.8mm % lw: {res_b['header_meta']}"
+    out_b = base64.b64decode(res_b["b64_gcode"]).decode("utf-8")
+    assert "G1 E-5.5000 F2700" in out_b and "G1 E5.5000 F2100" in out_b, "Missing Bowden 5.5mm retract/deretract!"
+    assert "F15000" in out_b and "M106 P0 S255" in out_b, "Missing custom travel_speed or M106 P0!"
+    gc_fw = gc_bowden.replace("; retraction_length = 5.5;5.5", "; use_firmware_retraction = 1")
+    res_fw = eng.process_gcode(gc_fw, PRESETS["pla_safe_wave"], include_output=True)
+    out_fw = base64.b64decode(res_fw["b64_gcode"]).decode("utf-8")
+    assert "\nG10\n" in out_fw and "\nG11\n" in out_fw, "Missing G10/G11 firmware retraction!"
+    print("PASS universal_printer_adapt| Bowden 5.5mm · G10/G11 · 0.8mm nozzle · M106 P0 · travel_speed verified")
+    # Test 13: SlicingPipelineCapabilityBase in-place psGCodePostProcess hook
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        gp = os.path.join(td, "pipe_test.gcode")
+        with open(gp, "w", encoding="utf-8") as f:
+            f.write(gc_bowden)
+        cap = WaveOverhangPipelineCapability()
+        class _MockCtx:
+            step = "psGCodePostProcess"
+            gcode_path = gp
+        res_pipe = cap.execute(_MockCtx())
+        assert isinstance(res_pipe, dict) and res_pipe.get("ok") and res_pipe.get("replaced", 0) >= 1, f"Pipeline failed: {res_pipe}"
+        with open(gp, "r", encoding="utf-8") as f:
+            patched_gc = f.read()
+        assert "WAVE_OVERHANG" in patched_gc or "Orca Wave Overhang Studio" in patched_gc, "Pipeline did not write wave overhangs in-place"
+        class _SkipCtx:
+            step = "psInit"
+            gcode_path = gp
+        res_skip = cap.execute(_SkipCtx())
+        assert res_skip.get("skipped") is True, "Pipeline should skip non-postprocess steps"
+    print("PASS slicing_pipeline_hook  | psGCodePostProcess in-place rewrite & step-skip verified")
+    print("ALL 13 WAVE OVERHANG STUDIO v1.2.0 TESTS PASSED!")
 
 
 if __name__ == "__main__":

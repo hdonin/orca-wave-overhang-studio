@@ -1,23 +1,17 @@
-# Orca Wave Overhang Studio (`v1.0.0`)
+# Orca Wave Overhang Studio v1.2.0
 
-**100% Offline Support-Free Wave & Arc Overhang G-Code Post-Processor for OrcaSlicer 2.5+** — crafted by **SevenLabs 3D (`@sevenlabs3d`)**.
+Automatic **Slicing Pipeline** + Interactive **Wave & Arc Overhang Studio** for OrcaSlicer 2.5+ — print steep 90-degree overhangs, flat counterbores, and wide bridges **support-free** on any FDM printer (Direct Drive, Bowden, CoreXY, Bedslinger, Klipper/Marlin/Anycubic/Bambu) and any nozzle diameter.
 
-## Highlights
-- **Concentric Wave Fronts & Smooth Concentric Arcs**: Rewrites `;TYPE:Overhang wall` and `;TYPE:Bridge` regions anchored to the previous layer into cooled support-free toolpaths.
-- **Printer-Safe G-Code Engine**: Preserves untouched lines verbatim, supports `M83` relative and `M82` absolute extrusion (with `G92 E` restore), boosts & restores part-cooling fan (`M106`), and automatically skips floating islands with zero anchor contact.
-- **Interactive 2D Layer Inspector**: Overlay Before/After toolpaths, support footprint, and anchor seeds per layer with pan & zoom.
-- **Strictly Low-Risk & Offline**: `< 65 KB` single-file plugin, zero network calls, zero shell execution, 6/6 automated tests PASS.
+## What's New in v1.2.0
+- **Automatic Slicing Pipeline (`psGCodePostProcess`)**: Converts overhangs automatically when you click *Slice Plate* in OrcaSlicer — zero manual file export required.
+- **UX 2.0 Quick Mode**: Clean 1-click preset workflow with all advanced tuning & safety guardrails tucked into a collapsible Advanced accordion.
+- **Auto Light & Dark Theme**: Matches your OrcaSlicer / OS color scheme automatically.
+- **Universal Multi-Printer Physics (from v1.1.0)**: Exact `exit_x/y` travel return, Direct Drive & Bowden (`0.15–8.0 mm`) retraction + `G10/G11` firmware retraction, nozzle-agnostic width & span guards, variable layer height `dz`, and `M106 P0`/S fan preservation.
 
-## Installation
-1. Download `orca_wave_overhang_studio_any.py` from Releases (or install directly from **Orca Cloud**).
-2. In **OrcaSlicer 2.5+**, open **Plugins -> Install Plugin** and select `orca_wave_overhang_studio_any.py`.
-3. Slice your model with **Supports OFF**, export `.gcode`, load it into **Orca Wave Overhang Studio**, inspect the wave layers, and export your processed `.gcode`.
-
-## Local Self-Test
-```bash
-python3 -m py_compile orca_wave_overhang_studio_any.py
-python3 orca_wave_overhang_studio_any.py
-```
+## Features
+- **100% Offline & Low-Risk**: Pure Python + NumPy + Shapely; zero network calls, zero audit-hook popups.
+- **Native `.gcode` & `.gcode.3mf` Support**: Preserves printer metadata, thumbnails, and MD5 checksums.
+- **Interactive Layer Inspector**: Inspect every overhang layer with Before/After comparison and safety warnings before printing.
 
 ## License
-MIT License — see `LICENSE`.
+MIT License — SevenLabs 3D (`@sevenlabs3d`)
